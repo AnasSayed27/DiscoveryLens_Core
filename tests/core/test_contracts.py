@@ -195,14 +195,14 @@ def test_presets_table_has_exact_three_presets() -> None:
         get_preset("unknown_preset")
 
 
-def test_config_loads_defaults_and_fails_closed_on_missing_keys() -> None:
+def test_config_loads_from_env_and_fails_closed_on_missing_keys() -> None:
     settings = load_settings(
         env={
-            "GEMINI_API_KEY_1": "gem-test-key",
+            "GEMINI_API_KEY": "gem-test-key",
             "TAVILY_API_KEY": "tav-test-key",
             "DISCOVERY_API_KEY": "disc-test-key",
             "AI_MODEL": "gemini-2.5-flash",
-            "EVALUATOR_MODEL": "gemini-2.5-flash-lite",
+            "Backup_MODEL": "gemini-2.5-flash-lite",
         }
     )
     assert settings.gemini_api_key.get_secret_value() == "gem-test-key"
@@ -215,4 +215,11 @@ def test_config_loads_defaults_and_fails_closed_on_missing_keys() -> None:
     assert "gem-test-key" not in repr(settings)
 
     with pytest.raises(ValidationError):
-        load_settings(env={"GEMINI_API_KEY_1": "only-one-key"}, dotenv_path=None)
+        load_settings(
+            env={
+                "GEMINI_API_KEY": "gem-test-key",
+                "TAVILY_API_KEY": "tav-test-key",
+                "DISCOVERY_API_KEY": "disc-test-key",
+            },
+            dotenv_path=None,
+        )
