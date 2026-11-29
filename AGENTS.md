@@ -3,6 +3,11 @@
 - Critical Paths (Vault Gear): core/ (schemas.py, ledger.py, tools.py, llm.py, pipeline.py, app.py)
 - Verify Command: `make check`
 
+## Workflow (S → L → B → C) — STRICT PHASE GATES
+- **Default on any new slice = Phase L (Lock ONLY):** Output Plan/Assumptions/Top 3 Risks (≤6 bullets), then write **ONLY** `<SCHEMAS_PATH>` and positive+negative tests in `tests/`. **HARD STOP — do NOT write implementation code or edit other files until I run `make lock` and reply `LOCKED — BUILD`.**
+- **Phase B (Build — ONLY after I reply `LOCKED — BUILD`):** Implement cleanly until `make check` passes without editing locked paths or dependencies.
+- **Fast Gear (ONLY if I start my message with `[FAST]`):** Implement directly, run `make check`, and stop for diff review.
+
 ## Hard Rules
 1. Never edit `tests/`, `schemas/`, or `Makefile` after `lock-slice` is set without asking.
 2. Never add or change dependencies without explicit approval (`ALLOW_DEP_CHANGE=1`).
