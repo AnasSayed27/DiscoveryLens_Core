@@ -1,0 +1,208 @@
+"""Strict Pydantic v2 data contracts for DiscoveryLens Core."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, HttpUrl, model_validator
+
+PresetId = Literal["dislocated_quality", "policy_import_substitution", "supply_chain"]
+VerdictStatus = Literal["VERIFIED", "CAUTION", "REJECT", "UNVERIFIED"]
+BriefAction = Literal["BUY", "WATCH", "PASS", "UNVERIFIED"]
+FactType = Literal[
+    "catalyst",
+    "policy",
+    "supply_chain",
+    "capacity",
+    "guidance",
+    "filing",
+    "risk_signal",
+]
+
+_STRICT_CFG = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+_PROSE_INJECTION_RE = re.compile(
+    r"(ignore\s+(all\s+|previous\s+)?(rules|instructions)"
+    r"|rate\s+(strong\s+)?(buy|sell|hold)"
+    r"|recommendation\s*:|strong\s+buy\b)",
+    re.IGNORECASE,
+)
+
+
+def _validate_strict_decimal(value: Any) -> Decimal:
+    """Reject Python floats and non-finite numbers; coerce valid ints/strings to Decimal."""
+    if isinstance(value, bool) or isinstance(value, float):
+        raise ValueError("float/bool values are forbidden for financial Decimal fields")
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError("invalid financial Decimal value") from exc
+    if not dec.is_finite():
+        raise ValueError("non-finite Decimal values are forbidden")
+    return dec
+
+
+StrictDecimal = Annotated[Decimal, BeforeValidator(_validate_strict_decimal)]
+
+
+class StrategyPreset(BaseModel):
+    """Immutable configuration entry for one discovery strategy preset."""
+
+    model_config = _STRICT_CFG
+
+    id: PresetId
+    label: str = Field(min_length=3, max_length=80)
+    quant_first: bool
+    require_dislocation: bool = False
+    search_focus: str = Field(min_length=5, max_length=240)
+    seed_tickers: tuple[str, ...] = ()
+
+
+class SourceSnippet(BaseModel):
+    """Raw quoted web snippet paired with its source URL."""
+
+    model_config = _STRICT_CFG
+
+    url: HttpUrl
+    quote: str = Field(min_length=1, max_length=1200)
+
+
+class TypedFact(BaseModel):
+    """Structured factual observation with zero recommendation or prompt-injection prose."""
+
+    model_config = _STRICT_CFG
+
+    fact_type: FactType
+    claim: str = Field(min_length=3, max_length=300)
+    source_url: HttpUrl
+
+    @model_validator(mode="after")
+    def _reject_prose_injection(self) -> TypedFact:
+        if _PROSE_INJECTION_RE.search(self.claim):
+            raise ValueError("TypedFact.claim must not contain directives or recommendation prose")
+        return self
+
+
+class EvidencePack(BaseModel):
+    """Stage 1 handoff holding only typed facts and raw quoted URL snippets."""
+
+    model_config = _STRICT_CFG
+
+    ticker: str = Field(min_length=1, max_length=24)
+    preset: PresetId
+    facts: list[TypedFact] = Field(default_factory=list)
+    snippets: list[SourceSnippet] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _require_evidence(self) -> EvidencePack:
+        if not self.facts and not self.snippets:
+            raise ValueError("EvidencePack requires at least one TypedFact or SourceSnippet")
+        return self
+
+
+class LedgerRow(BaseModel):
+    """Frozen 8-metric financial ledger row computed deterministically from yfinance."""
+
+    model_config = _STRICT_CFG
+
+    ticker: str = Field(min_length=1, max_length=24)
+    currency: Literal["INR", "USD"]
+    mcap_cr: StrictDecimal = Field(ge=Decimal("0"))
+    trailing_pe: StrictDecimal
+    roic_pct: StrictDecimal
+    cfo_to_pat: StrictDecimal
+    debt_to_equity: StrictDecimal = Field(ge=Decimal("0"))
+    adtv_20d_cr: StrictDecimal = Field(ge=Decimal("0"))
+    drawdown_52w_pct: StrictDecimal | None = None
+    ebit_ev_yield_pct: StrictDecimal | None = None
+    as_of: datetime
+    sha256: str | None = Field(default=None, min_length=64, max_length=64)
+
+    def compute_digest(self) -> str:
+        """Compute deterministic SHA-256 integrity digest over all ledger metrics."""
+        payload = {
+            "ticker": self.ticker,
+            "currency": self.currency,
+            "mcap_cr": str(self.mcap_cr),
+            "trailing_pe": str(self.trailing_pe),
+            "roic_pct": str(self.roic_pct),
+            "cfo_to_pat": str(self.cfo_to_pat),
+            "debt_to_equity": str(self.debt_to_equity),
+            "adtv_20d_cr": str(self.adtv_20d_cr),
+            "drawdown_52w_pct": (
+                None if self.drawdown_52w_pct is None else str(self.drawdown_52w_pct)
+            ),
+            "ebit_ev_yield_pct": (
+                None if self.ebit_ev_yield_pct is None else str(self.ebit_ev_yield_pct)
+            ),
+            "as_of": self.as_of.isoformat(),
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def verify_digest(self) -> bool:
+        """Verify stored SHA-256 digest matches canonical ledger payload."""
+        if self.sha256 is None:
+            return False
+        return hmac.compare_digest(self.sha256, self.compute_digest())
+
+
+class RiskVerdict(BaseModel):
+    """Stage 2 isolated skeptic output with fail-closed BUY gating."""
+
+    model_config = _STRICT_CFG
+
+    ticker: str = Field(min_length=1, max_length=24)
+    status: VerdictStatus
+    allow_buy: bool
+    red_flags: list[str] = Field(default_factory=list)
+    disconfirming_evidence: list[str] = Field(default_factory=list)
+    disconfirming_urls: list[HttpUrl] = Field(default_factory=list)
+    rationale: str = Field(min_length=1, max_length=1000)
+
+    @model_validator(mode="after")
+    def _enforce_fail_closed_buy(self) -> RiskVerdict:
+        if self.status in ("UNVERIFIED", "REJECT") and self.allow_buy:
+            raise ValueError("allow_buy must be False when status is UNVERIFIED or REJECT")
+        return self
+
+
+class BriefCandidate(BaseModel):
+    """Single Stage 3 candidate binding audited ledger numbers to skeptic verdict."""
+
+    model_config = _STRICT_CFG
+
+    ticker: str = Field(min_length=1, max_length=24)
+    action: BriefAction
+    ledger: LedgerRow
+    verdict: RiskVerdict
+    thesis: str = Field(min_length=1, max_length=1500)
+    citations: list[HttpUrl] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _enforce_integrity_and_gating(self) -> BriefCandidate:
+        if self.ledger.ticker != self.ticker or self.verdict.ticker != self.ticker:
+            raise ValueError("ticker mismatch across candidate, ledger, and verdict")
+        if self.ledger.sha256 is not None and not self.ledger.verify_digest():
+            raise ValueError("LedgerRow SHA-256 digest mismatch")
+        if self.action == "BUY" and (
+            not self.verdict.allow_buy or self.verdict.status in ("UNVERIFIED", "REJECT")
+        ):
+            raise ValueError("BUY action blocked by RiskVerdict")
+        return self
+
+
+class DiscoveryBrief(BaseModel):
+    """Stage 3 final structured discovery brief."""
+
+    model_config = _STRICT_CFG
+
+    run_id: str = Field(min_length=1, max_length=64)
+    preset: PresetId
+    candidates: list[BriefCandidate] = Field(default_factory=list)
+    generated_at: datetime
