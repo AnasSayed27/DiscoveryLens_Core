@@ -206,3 +206,38 @@ class DiscoveryBrief(BaseModel):
     preset: PresetId
     candidates: list[BriefCandidate] = Field(default_factory=list)
     generated_at: datetime
+
+
+class KillSwitchResult(BaseModel):
+    """Deterministic kill-switch evaluation output for a single LedgerRow."""
+
+    model_config = _STRICT_CFG
+
+    ticker: str = Field(min_length=1, max_length=24)
+    passed: bool
+    reasons: list[str] = Field(default_factory=list)
+
+
+class CandidateLedger(BaseModel):
+    """Immutable, SHA-256 verified candidate ledger produced by Stage 1."""
+
+    model_config = _STRICT_CFG
+
+    preset: PresetId
+    rows: list[LedgerRow] = Field(default_factory=list)
+    rejected: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_sealed_unique_rows(self) -> CandidateLedger:
+        seen: set[str] = set()
+        for row in self.rows:
+            if row.ticker in seen:
+                raise ValueError(f"Duplicate ticker in CandidateLedger: {row.ticker}")
+            seen.add(row.ticker)
+            if not row.verify_digest():
+                raise ValueError(f"Unsealed or tampered LedgerRow for {row.ticker}")
+        return self
+
+    def verify_all(self) -> bool:
+        """Re-verify SHA-256 integrity across all stored LedgerRow entries."""
+        return all(row.verify_digest() for row in self.rows)
