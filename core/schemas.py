@@ -241,3 +241,66 @@ class CandidateLedger(BaseModel):
     def verify_all(self) -> bool:
         """Re-verify SHA-256 integrity across all stored LedgerRow entries."""
         return all(row.verify_digest() for row in self.rows)
+
+
+class SearchResultItem(BaseModel):
+    """Single Tavily web result wrapped in randomized nonce XML delimiters."""
+
+    model_config = _STRICT_CFG
+
+    url: HttpUrl
+    title: str = Field(min_length=1, max_length=300)
+    raw_snippet: str = Field(min_length=1, max_length=2000)
+    wrapped_snippet: str = Field(min_length=1, max_length=3000)
+
+
+class SearchToolResult(BaseModel):
+    """Guarded Tavily search outcome enforcing ASI01/ASI02/ASI10 contracts."""
+
+    model_config = _STRICT_CFG
+
+    status: Literal["OK", "DUPLICATE_STOP", "BUDGET_EXCEEDED"]
+    query: str = Field(min_length=1, max_length=400)
+    normalized_query: str = Field(min_length=1, max_length=400)
+    nonce: str | None = Field(default=None, min_length=8, max_length=64)
+    results: list[SearchResultItem] = Field(default_factory=list)
+    remaining_budget: int = Field(ge=0, le=6)
+    message: str | None = None
+
+    @model_validator(mode="after")
+    def _enforce_search_invariants(self) -> SearchToolResult:
+        if self.status == "DUPLICATE_STOP":
+            if self.message != "DUPLICATE_STOP" or self.results:
+                raise ValueError(
+                    "DUPLICATE_STOP requires message='DUPLICATE_STOP' and empty results"
+                )
+        elif self.status == "BUDGET_EXCEEDED":
+            if self.remaining_budget != 0 or self.results:
+                raise ValueError("BUDGET_EXCEEDED requires remaining_budget=0 and empty results")
+        else:
+            if not self.nonce:
+                raise ValueError("OK SearchToolResult requires a non-empty nonce")
+            open_tag = f"<web_{self.nonce}>"
+            close_tag = f"</web_{self.nonce}>"
+            for item in self.results:
+                if not (
+                    item.wrapped_snippet.startswith(open_tag)
+                    and item.wrapped_snippet.endswith(close_tag)
+                ):
+                    raise ValueError("wrapped_snippet must be enclosed in <web_{nonce}> tags")
+                inner = item.wrapped_snippet[len(open_tag) : -len(close_tag)]
+                if close_tag.lower() in inner.lower():
+                    raise ValueError("Unescaped closing </web_{nonce}> tag inside wrapped_snippet")
+        return self
+
+
+class LLMResponse(BaseModel):
+    """Structured response metadata from the guarded Gemini client."""
+
+    model_config = _STRICT_CFG
+
+    text: str
+    model_used: str = Field(min_length=1)
+    used_backup: bool = False
+    primary_attempts: int = Field(ge=0, le=3)
+    total_attempts: int = Field(ge=1)
