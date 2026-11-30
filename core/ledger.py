@@ -1,0 +1,242 @@
+"""Deterministic financial candidate ledger, kill-switch gate, and ASI06 integrity checks."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any, Literal
+
+import yfinance as yf  # type: ignore[import-untyped]
+from pydantic import ValidationError
+
+from core.presets import get_preset
+from core.schemas import CandidateLedger, KillSwitchResult, LedgerRow, PresetId
+
+Currency = Literal["INR", "USD"]
+_INR_CRORE = Decimal("10000000")
+_USD_MILLION = Decimal("1000000")
+_QUANT_DEC = Decimal("0.0001")
+_DEFAULT_TAX_RATE = Decimal("0.25")
+_FINANCIAL_KEYWORDS = ("financial", "bank", "insurance", "nbfc", "lending", "credit")
+
+
+class LedgerDataError(ValueError):
+    """Raised when required yfinance financial metrics are missing or invalid."""
+
+
+class LedgerTamperError(ValueError):
+    """Raised when LedgerRow or CandidateLedger SHA-256 integrity verification fails."""
+
+
+@dataclass(frozen=True)
+class KillSwitchThresholds:
+    """Relaxed numeric gates enforced fail-closed for dislocated_quality."""
+
+    min_mcap_inr_cr: Decimal = Decimal("700")
+    min_mcap_usd_m: Decimal = Decimal("100")
+    min_adtv_inr_cr: Decimal = Decimal("2")
+    min_adtv_usd_m: Decimal = Decimal("0.5")
+    min_roic_pct: Decimal = Decimal("12")
+    min_cfo_to_pat: Decimal = Decimal("0.40")
+    max_debt_to_equity: Decimal = Decimal("1.20")
+    max_trailing_pe: Decimal = Decimal("100")
+    min_drawdown_52w_pct: Decimal = Decimal("10")
+    min_ebit_ev_yield_pct: Decimal = Decimal("1.5")
+
+
+DISLOCATED_QUALITY_THRESHOLDS = KillSwitchThresholds()
+
+
+def _to_dec(value: Any, field: str) -> Decimal:
+    if value is None or isinstance(value, bool):
+        raise LedgerDataError(f"Missing or boolean value for {field}")
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise LedgerDataError(f"Invalid numeric value for {field}") from exc
+    if not dec.is_finite():
+        raise LedgerDataError(f"Non-finite numeric value for {field}")
+    return dec
+
+
+def _opt_dec(value: Any, field: str) -> Decimal | None:
+    return None if value is None else _to_dec(value, field)
+
+
+def _q(value: Decimal) -> Decimal:
+    return value.quantize(_QUANT_DEC, rounding=ROUND_HALF_UP).normalize()
+
+
+def _resolve_currency(symbol: str, info: Mapping[str, Any]) -> tuple[Currency, Decimal]:
+    raw_cur = str(info.get("currency") or "").strip().upper()
+    if symbol.endswith((".NS", ".BO")) or raw_cur == "INR":
+        if raw_cur and raw_cur != "INR":
+            raise LedgerDataError(f"Currency mismatch for Indian ticker {symbol}: {raw_cur}")
+        return "INR", _INR_CRORE
+    if raw_cur in ("", "USD"):
+        return "USD", _USD_MILLION
+    raise LedgerDataError(f"Unsupported currency {raw_cur} for {symbol}")
+
+
+def _compute_adtv(ticker_obj: Any, unit_divisor: Decimal, symbol: str) -> Decimal:
+    hist = ticker_obj.history(period="1y")
+    if hist is None or getattr(hist, "empty", True):
+        raise LedgerDataError(f"Empty price history for {symbol}")
+    mean_val = _to_dec((hist["Close"].tail(20) * hist["Volume"].tail(20)).mean(), "adtv")
+    if mean_val < 0:
+        raise LedgerDataError(f"Negative ADTV for {symbol}")
+    return _q(mean_val / unit_divisor)
+
+
+def _compute_debt_to_equity(info: Mapping[str, Any]) -> Decimal:
+    debt = _opt_dec(info.get("totalDebt"), "totalDebt")
+    equity = _opt_dec(info.get("totalStockholderEquity"), "totalStockholderEquity")
+    if debt is not None and equity is not None and equity > 0:
+        return _q(debt / equity)
+    dte_pct = _opt_dec(info.get("debtToEquity"), "debtToEquity")
+    if dte_pct is not None and dte_pct >= 0:
+        return _q(dte_pct / Decimal("100"))
+    raise LedgerDataError("Missing Debt/Equity data")
+
+
+def _compute_roic(info: Mapping[str, Any], ebit: Decimal | None) -> Decimal:
+    equity = _opt_dec(info.get("totalStockholderEquity"), "totalStockholderEquity")
+    debt = _opt_dec(info.get("totalDebt"), "totalDebt") or Decimal("0")
+    cash = _opt_dec(info.get("totalCash"), "totalCash") or Decimal("0")
+    if ebit is not None and equity is not None:
+        invested = equity + debt - cash if (equity + debt - cash) > 0 else equity + debt
+        if invested > 0:
+            tax_raw = _opt_dec(info.get("effectiveTaxRate"), "effectiveTaxRate")
+            tax = tax_raw if (tax_raw is not None and 0 <= tax_raw <= 1) else _DEFAULT_TAX_RATE
+            return _q((ebit * (Decimal("1") - tax) / invested) * Decimal("100"))
+    roe = _opt_dec(info.get("returnOnEquity"), "returnOnEquity")
+    if roe is not None:
+        return _q(roe * Decimal("100"))
+    raise LedgerDataError("Missing ROIC/ROE inputs")
+
+
+def _build_from_ticker(symbol: str, obj: Any, as_of: datetime) -> tuple[LedgerRow, str | None]:
+    info = getattr(obj, "info", None)
+    if not isinstance(info, Mapping) or not info:
+        raise LedgerDataError(f"Missing yfinance info for {symbol}")
+    currency, divisor = _resolve_currency(symbol, info)
+    cfo = _to_dec(info.get("operatingCashflow"), "operatingCashflow")
+    pat = _to_dec(info.get("netIncomeToCommon"), "netIncomeToCommon")
+    if pat == 0:
+        raise LedgerDataError(f"Zero net income for {symbol}")
+    ebit_raw = info.get("ebit") if info.get("ebit") is not None else info.get("operatingIncome")
+    ebit = _opt_dec(ebit_raw, "ebit")
+    raw_px = info.get("currentPrice")
+    price = _opt_dec(raw_px if raw_px is not None else info.get("regularMarketPrice"), "price")
+    high_52w = _opt_dec(info.get("fiftyTwoWeekHigh"), "fiftyTwoWeekHigh")
+    drawdown = (
+        _q(max(Decimal("0"), ((high_52w - price) / high_52w) * Decimal("100")))
+        if (price and high_52w and high_52w > 0 and price > 0)
+        else None
+    )
+    ev = _opt_dec(info.get("enterpriseValue"), "enterpriseValue")
+    ebit_yield = _q((ebit / ev) * Decimal("100")) if (ebit is not None and ev and ev > 0) else None
+    row = LedgerRow(
+        ticker=symbol,
+        currency=currency,
+        mcap_cr=_q(_to_dec(info.get("marketCap"), "marketCap") / divisor),
+        trailing_pe=_q(_to_dec(info.get("trailingPE"), "trailingPE")),
+        roic_pct=_compute_roic(info, ebit),
+        cfo_to_pat=_q(cfo / pat),
+        debt_to_equity=_compute_debt_to_equity(info),
+        adtv_20d_cr=_compute_adtv(obj, divisor, symbol),
+        drawdown_52w_pct=drawdown,
+        ebit_ev_yield_pct=ebit_yield,
+        as_of=as_of,
+    )
+    sector = str(info["sector"]).strip() if info.get("sector") is not None else None
+    return row.model_copy(update={"sha256": row.compute_digest()}), sector
+
+
+def build_ledger_row(
+    ticker: str,
+    *,
+    ticker_factory: Callable[[str], Any] | None = None,
+    as_of: datetime | None = None,
+) -> LedgerRow:
+    """Fetch yfinance data for ticker and return a SHA-256 sealed frozen LedgerRow."""
+    symbol = ticker.strip().upper()
+    if not symbol:
+        raise LedgerDataError("Ticker symbol must not be empty")
+    factory = ticker_factory or yf.Ticker
+    row, _ = _build_from_ticker(symbol, factory(symbol), as_of or datetime.now(UTC))
+    return row
+
+
+def evaluate_kill_switch(
+    row: LedgerRow, *, preset: PresetId, sector: str | None = None
+) -> KillSwitchResult:
+    """Apply fail-closed quantitative kill-switch only for dislocated_quality."""
+    if not get_preset(preset).require_dislocation:
+        return KillSwitchResult(ticker=row.ticker, passed=True, reasons=[])
+
+    t = DISLOCATED_QUALITY_THRESHOLDS
+    reasons: list[str] = []
+    if sector and any(kw in sector.lower() for kw in _FINANCIAL_KEYWORDS):
+        reasons.append(f"excluded financial sector ({sector})")
+    min_mcap = t.min_mcap_inr_cr if row.currency == "INR" else t.min_mcap_usd_m
+    min_adtv = t.min_adtv_inr_cr if row.currency == "INR" else t.min_adtv_usd_m
+    for name, val, floor in (
+        ("mcap_cr", row.mcap_cr, min_mcap),
+        ("adtv_20d_cr", row.adtv_20d_cr, min_adtv),
+        ("roic_pct", row.roic_pct, t.min_roic_pct),
+        ("cfo_to_pat", row.cfo_to_pat, t.min_cfo_to_pat),
+        ("drawdown_52w_pct", row.drawdown_52w_pct, t.min_drawdown_52w_pct),
+        ("ebit_ev_yield_pct", row.ebit_ev_yield_pct, t.min_ebit_ev_yield_pct),
+    ):
+        if val is None:
+            reasons.append(f"{name} is None")
+        elif val < floor:
+            reasons.append(f"{name} {val} < {floor}")
+    if row.debt_to_equity > t.max_debt_to_equity:
+        reasons.append(f"debt_to_equity {row.debt_to_equity} > {t.max_debt_to_equity}")
+    if row.trailing_pe <= 0 or row.trailing_pe > t.max_trailing_pe:
+        reasons.append(f"trailing_pe {row.trailing_pe} out of (0, {t.max_trailing_pe}]")
+    return KillSwitchResult(ticker=row.ticker, passed=(len(reasons) == 0), reasons=reasons)
+
+
+def screen_candidates(
+    tickers: Sequence[str],
+    *,
+    preset: PresetId,
+    ticker_factory: Callable[[str], Any] | None = None,
+    as_of: datetime | None = None,
+) -> CandidateLedger:
+    """Build sealed CandidateLedger across tickers, gating dislocated_quality fail-closed."""
+    cfg = get_preset(preset)
+    factory = ticker_factory or yf.Ticker
+    stamp = as_of or datetime.now(UTC)
+    rows: list[LedgerRow] = []
+    rejected: dict[str, str] = {}
+    seen: set[str] = set()
+    for raw in tickers:
+        symbol = raw.strip().upper()
+        if not symbol or symbol in seen:
+            continue
+        seen.add(symbol)
+        try:
+            row, sector = _build_from_ticker(symbol, factory(symbol), stamp)
+        except (LedgerDataError, ValidationError) as exc:
+            rejected[symbol] = str(exc)
+            continue
+        if cfg.require_dislocation:
+            verdict = evaluate_kill_switch(row, preset=preset, sector=sector)
+            if not verdict.passed:
+                rejected[symbol] = "; ".join(verdict.reasons)
+                continue
+        rows.append(row)
+    return CandidateLedger(preset=preset, rows=rows, rejected=rejected)
+
+
+def verify_ledger_integrity(target: LedgerRow | CandidateLedger) -> None:
+    """Verify SHA-256 digests on a LedgerRow or CandidateLedger before Stage 3."""
+    for row in ([target] if isinstance(target, LedgerRow) else target.rows):
+        if not row.verify_digest():
+            raise LedgerTamperError(f"SHA-256 verification failed for {row.ticker}")
