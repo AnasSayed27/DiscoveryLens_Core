@@ -61,6 +61,8 @@ class StrategyPreset(BaseModel):
     require_dislocation: bool = False
     search_focus: str = Field(min_length=5, max_length=240)
     seed_tickers: tuple[str, ...] = ()
+    gather_guidance: str = Field(default="", max_length=1200)
+    skeptic_guidance: str = Field(default="", max_length=1200)
 
 
 class SourceSnippet(BaseModel):
@@ -304,3 +306,56 @@ class LLMResponse(BaseModel):
     used_backup: bool = False
     primary_attempts: int = Field(ge=0, le=3)
     total_attempts: int = Field(ge=1)
+
+
+PipelineEventType = Literal["stage", "ticker", "result", "error", "ping"]
+
+
+class SearchQueryPlan(BaseModel):
+    """Structured Stage 1/2 search query plan bounded by stage budget."""
+
+    model_config = _STRICT_CFG
+
+    queries: list[str] = Field(min_length=1, max_length=6)
+    tickers: list[str] = Field(default_factory=list)
+
+
+class Stage1Extraction(BaseModel):
+    """Structured Stage 1 output containing only validated EvidencePack records."""
+
+    model_config = _STRICT_CFG
+
+    packs: list[EvidencePack] = Field(default_factory=list)
+
+
+class SynthesisDraft(BaseModel):
+    """Structured Stage 3 narrative draft bound deterministically to LedgerRow & RiskVerdict."""
+
+    model_config = _STRICT_CFG
+
+    action: BriefAction
+    thesis: str = Field(min_length=1, max_length=1500)
+    citations: list[HttpUrl] = Field(min_length=1)
+
+
+class PipelineEvent(BaseModel):
+    """Typed live stream event emitted by the 3-stage pipeline and Slice 5 SSE."""
+
+    model_config = _STRICT_CFG
+
+    event: PipelineEventType
+    run_id: str = Field(min_length=1, max_length=64)
+    stage: Literal[1, 2, 3] | None = None
+    ticker: str | None = Field(default=None, min_length=1, max_length=24)
+    message: str | None = Field(default=None, max_length=500)
+    brief: DiscoveryBrief | None = None
+
+    @model_validator(mode="after")
+    def _enforce_event_payload(self) -> PipelineEvent:
+        if self.event == "ticker" and not self.ticker:
+            raise ValueError("ticker event requires non-empty ticker")
+        if self.event == "result" and self.brief is None:
+            raise ValueError("result event requires DiscoveryBrief payload")
+        if self.event == "error" and not (self.message and self.message.strip()):
+            raise ValueError("error event requires non-empty message")
+        return self
