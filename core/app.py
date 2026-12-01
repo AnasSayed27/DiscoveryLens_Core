@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import re
 import time
 import uuid
 from collections import deque
@@ -17,24 +16,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from sse_starlette.sse import EventSourceResponse
 
 from core import schemas as sc
-from core.config import Settings, load_settings
+from core.config import Settings, load_settings, sanitize_error
 from core.pipeline import run_pipeline
 
 PipelineRunner = Callable[..., sc.DiscoveryBrief]
 Clock = Callable[[], float]
-_TRACE_FILE_RE = re.compile(r'File\s+["\'][^"\']+["\'](?:,\s*line\s+\d+)?', re.IGNORECASE)
-_TRACEBACK_RE = re.compile(r"traceback(?:\s*\(most recent call last\):?)?", re.IGNORECASE)
-
-
-def _sanitize_error(exc: Exception, settings: Settings) -> str:
-    """Scrub configured secrets and traceback internals from client-facing errors."""
-    msg = str(exc) or "Pipeline run failed"
-    for sec in (settings.gemini_api_key, settings.tavily_api_key, settings.discovery_api_key):
-        val = sec.get_secret_value()
-        if val:
-            msg = msg.replace(val, "[REDACTED]")
-    msg = _TRACE_FILE_RE.sub("[internal]", _TRACEBACK_RE.sub("Internal error:", msg))
-    return msg[:450].strip() or "Pipeline run failed"
 
 
 class _PerIpRateLimiter:
@@ -148,7 +134,7 @@ async def _execute_run(
             store.append_event(record, ev)
     except Exception as exc:
         if not record.done:
-            msg = _sanitize_error(exc, cfg)
+            msg = sanitize_error(exc, cfg)
             ev = sc.PipelineEvent(event="error", run_id=record.run_id, stage=1, message=msg)
             store.append_event(record, ev)
 

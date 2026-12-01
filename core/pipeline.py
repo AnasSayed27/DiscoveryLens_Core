@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ValidationError
 
 from core import schemas as sc
-from core.config import Settings
+from core.config import Settings, sanitize_error
 from core.ledger import screen_candidates, verify_ledger_integrity
 from core.llm import GuardedGeminiClient
 from core.presets import get_preset
@@ -258,9 +258,6 @@ def run_pipeline(
             verdicts=verdicts, llm_client=llm, on_event=on_event, as_of=stamp,
         )
     except Exception as exc:
-        safe = str(exc)
-        for sec in (settings.gemini_api_key, settings.tavily_api_key, settings.discovery_api_key):
-            safe = safe.replace(sec.get_secret_value(), "[REDACTED]")
-        msg = safe[:450] or "Error"
+        msg = sanitize_error(exc, settings)
         _emit(on_event, sc.PipelineEvent(event="error", run_id=run_id, stage=stage, message=msg))
-        raise PipelineError(f"Stage {stage} aborted: {safe}") from exc
+        raise PipelineError(f"Stage {stage} aborted: {msg}") from exc

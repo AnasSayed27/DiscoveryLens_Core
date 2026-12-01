@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+
+_TRACE_FILE_RE = re.compile(r'File\s+["\'][^"\']+["\'](?:,\s*line\s+\d+)?', re.IGNORECASE)
+_TRACEBACK_RE = re.compile(r"traceback(?:\s*\(most recent call last\):?)?", re.IGNORECASE)
 
 
 class Settings(BaseModel):
@@ -62,3 +66,13 @@ def load_settings(
         if raw_val is not None and raw_val.strip() != "":
             payload[field_name] = raw_val
     return Settings.model_validate(payload)
+
+
+def sanitize_error(exc: Exception, settings: Settings) -> str:
+    """Scrub configured secrets and traceback internals from client-facing errors."""
+    msg = str(exc) or "Pipeline run failed"
+    for sec in (settings.gemini_api_key, settings.tavily_api_key, settings.discovery_api_key):
+        if val := sec.get_secret_value():
+            msg = msg.replace(val, "[REDACTED]")
+    msg = _TRACE_FILE_RE.sub("[internal]", _TRACEBACK_RE.sub("Internal error:", msg))
+    return msg[:450].strip() or "Pipeline run failed"
