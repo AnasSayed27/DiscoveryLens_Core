@@ -491,9 +491,9 @@ def test_live_smoke_one_nse_ticker() -> None:
     allowed: list[str] = []
 
     def one_ticker_only(symbol: str) -> Any:
-        if not allowed:
-            allowed.append(symbol)
-        if symbol == allowed[0]:
+        if symbol.endswith((".NS", ".BO")) and (not allowed or symbol == allowed[0]):
+            if not allowed:
+                allowed.append(symbol)
             return yf.Ticker(symbol)
         return _FakeTicker({}, [], [])
 
@@ -501,7 +501,7 @@ def test_live_smoke_one_nse_ticker() -> None:
         run_id="live-smoke-1",
         preset_id="supply_chain",
         settings=settings,
-        context="Focus strictly on TCS.NS as a global IT engineering supply-chain partner.",
+        context="Focus strictly on ticker TCS.NS (Tata Consultancy Services, NSE: TCS.NS).",
         ticker_factory=one_ticker_only,
     )
     assert len(brief.candidates) == 1
