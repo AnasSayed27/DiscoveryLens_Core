@@ -1,6 +1,6 @@
 # DiscoveryLens Core
 
-Guardrailed 3-stage equity discovery microservice (`FastAPI` + resumable `SSE` + `Pydantic v2` + `google-genai` + `Tavily` + `yfinance`), distilled from a ~17k LOC v1 monolith into **1,449 lines of strict, auditable Python (`core/*.py`)**.
+Guardrailed 3-stage equity discovery microservice (`FastAPI` + resumable `SSE` + `Pydantic v2` + `google-genai` + `Tavily` + `yfinance`) implemented in **1,449 lines of strict, auditable Python (`core/*.py`)**.
 
 ## Table of Contents
 - [Architecture Flow](#architecture-flow)
@@ -124,11 +124,11 @@ uvicorn core.app:create_app --factory --host 127.0.0.1 --port 8000
 
 Grounded in [`docs/DECISIONS.md`](./docs/DECISIONS.md) and [`docs/PLAN.md`](./docs/PLAN.md):
 
-| Decision | Choice Made | Why (vs v1 ~17k LOC) | Trade-off Accepted |
+| Decision | Choice Made | Engineering Rationale | Trade-off Accepted |
 | :--- | :--- | :--- | :--- |
-| **Pipeline Topology** | 3 isolated stages (`Gather -> Skeptic -> Synthesize`) | Replaces 5 phases & depth loops; prevents Stage 1 prose bias from leaking into Stage 2/3 | +2–4s extra LLM round-trip |
-| **Strategy Presets** | 1 `StrategyPreset` config table (`3` presets, `1` path each) | Replaces 8 hardcoded branches/prompts while always enriching via `yfinance` | Web-first presets favor news-covered names |
-| **Financial Ledger** | Unified frozen 8-metric `LedgerRow` + `StrictDecimal` + SHA-256 | Replaces ~1.7k LOC of DCF/WACC/momentum; ensures audited `yfinance` truth | Patchy NSE filings (~2.6% missing EBIT) fail closed under `dislocated_quality` |
+| **Pipeline Topology** | 3 isolated stages (`Gather -> Skeptic -> Synthesize`) | Separates fact gathering, adversarial verification, and synthesis so Stage 1 data cannot bias Stage 2/3 | +2–4s extra LLM round-trip |
+| **Strategy Presets** | 1 `StrategyPreset` config table (`3` presets, `1` path each) | Centralizes strategy routing (`quant_first` vs web-first) while always enriching candidates via `yfinance` | Web-first presets favor news-covered names |
+| **Financial Ledger** | Unified frozen 8-metric `LedgerRow` + `StrictDecimal` + SHA-256 | Keeps quantitative screening deterministic and auditable directly from `yfinance` | Patchy NSE filings (~2.6% missing EBIT) fail closed under `dislocated_quality` |
 | **Guardrails & Quotas** | `<web_{nonce}>`, `6`/`4` caps, exact dedup, single `.env` key + backup model | Drops multi-key rotation and fuzzy dedup false-positives | Daily quota exhaustion halts runs until `.env` key/model is updated |
 | **Transport & State** | Async job + resumable SSE (`Last-Event-ID`, RAM buffer, `300s` TTL) | Survives browser refreshes & Wi-Fi drops without DB infra | In-memory `run_id` state & `5/min` IP limits reset on process restart |
 
