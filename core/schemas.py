@@ -16,16 +16,11 @@ PresetId = Literal["dislocated_quality", "policy_import_substitution", "supply_c
 VerdictStatus = Literal["VERIFIED", "CAUTION", "REJECT", "UNVERIFIED"]
 BriefAction = Literal["BUY", "WATCH", "PASS", "UNVERIFIED"]
 FactType = Literal[
-    "catalyst",
-    "policy",
-    "supply_chain",
-    "capacity",
-    "guidance",
-    "filing",
-    "risk_signal",
+    "catalyst", "policy", "supply_chain", "capacity", "guidance", "filing", "risk_signal"
 ]
+PipelineEventType = Literal["stage", "ticker", "result", "error", "ping"]
+RunStatus = Literal["queued", "running", "completed", "failed"]
 
-_STRICT_CFG = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
 _PROSE_INJECTION_RE = re.compile(
     r"(ignore\s+(all\s+|previous\s+)?(rules|instructions)"
     r"|rate\s+(strong\s+)?(buy|sell|hold)"
@@ -50,11 +45,13 @@ def _validate_strict_decimal(value: Any) -> Decimal:
 StrictDecimal = Annotated[Decimal, BeforeValidator(_validate_strict_decimal)]
 
 
-class StrategyPreset(BaseModel):
+class _StrictModel(BaseModel):
+    """Base contract enforcing frozen, whitespace-stripped, extra-forbid semantics."""
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+
+
+class StrategyPreset(_StrictModel):
     """Immutable configuration entry for one discovery strategy preset."""
-
-    model_config = _STRICT_CFG
-
     id: PresetId
     label: str = Field(min_length=3, max_length=80)
     quant_first: bool
@@ -65,20 +62,14 @@ class StrategyPreset(BaseModel):
     skeptic_guidance: str = Field(default="", max_length=1200)
 
 
-class SourceSnippet(BaseModel):
+class SourceSnippet(_StrictModel):
     """Raw quoted web snippet paired with its source URL."""
-
-    model_config = _STRICT_CFG
-
     url: HttpUrl
     quote: str = Field(min_length=1, max_length=1200)
 
 
-class TypedFact(BaseModel):
+class TypedFact(_StrictModel):
     """Structured factual observation with zero recommendation or prompt-injection prose."""
-
-    model_config = _STRICT_CFG
-
     fact_type: FactType
     claim: str = Field(min_length=3, max_length=300)
     source_url: HttpUrl
@@ -90,11 +81,8 @@ class TypedFact(BaseModel):
         return self
 
 
-class EvidencePack(BaseModel):
+class EvidencePack(_StrictModel):
     """Stage 1 handoff holding only typed facts and raw quoted URL snippets."""
-
-    model_config = _STRICT_CFG
-
     ticker: str = Field(min_length=1, max_length=24)
     preset: PresetId
     facts: list[TypedFact] = Field(default_factory=list)
@@ -107,11 +95,8 @@ class EvidencePack(BaseModel):
         return self
 
 
-class LedgerRow(BaseModel):
+class LedgerRow(_StrictModel):
     """Frozen 8-metric financial ledger row computed deterministically from yfinance."""
-
-    model_config = _STRICT_CFG
-
     ticker: str = Field(min_length=1, max_length=24)
     currency: Literal["INR", "USD"]
     mcap_cr: StrictDecimal = Field(ge=Decimal("0"))
@@ -127,38 +112,25 @@ class LedgerRow(BaseModel):
 
     def compute_digest(self) -> str:
         """Compute deterministic SHA-256 integrity digest over all ledger metrics."""
+        dd, ey = self.drawdown_52w_pct, self.ebit_ev_yield_pct
         payload = {
-            "ticker": self.ticker,
-            "currency": self.currency,
-            "mcap_cr": str(self.mcap_cr),
-            "trailing_pe": str(self.trailing_pe),
-            "roic_pct": str(self.roic_pct),
-            "cfo_to_pat": str(self.cfo_to_pat),
-            "debt_to_equity": str(self.debt_to_equity),
-            "adtv_20d_cr": str(self.adtv_20d_cr),
-            "drawdown_52w_pct": (
-                None if self.drawdown_52w_pct is None else str(self.drawdown_52w_pct)
-            ),
-            "ebit_ev_yield_pct": (
-                None if self.ebit_ev_yield_pct is None else str(self.ebit_ev_yield_pct)
-            ),
-            "as_of": self.as_of.isoformat(),
+            "ticker": self.ticker, "currency": self.currency, "mcap_cr": str(self.mcap_cr),
+            "trailing_pe": str(self.trailing_pe), "roic_pct": str(self.roic_pct),
+            "cfo_to_pat": str(self.cfo_to_pat), "debt_to_equity": str(self.debt_to_equity),
+            "adtv_20d_cr": str(self.adtv_20d_cr), "as_of": self.as_of.isoformat(),
+            "drawdown_52w_pct": None if dd is None else str(dd),
+            "ebit_ev_yield_pct": None if ey is None else str(ey),
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()
 
     def verify_digest(self) -> bool:
         """Verify stored SHA-256 digest matches canonical ledger payload."""
-        if self.sha256 is None:
-            return False
-        return hmac.compare_digest(self.sha256, self.compute_digest())
+        return self.sha256 is not None and hmac.compare_digest(self.sha256, self.compute_digest())
 
 
-class RiskVerdict(BaseModel):
+class RiskVerdict(_StrictModel):
     """Stage 2 isolated skeptic output with fail-closed BUY gating."""
-
-    model_config = _STRICT_CFG
-
     ticker: str = Field(min_length=1, max_length=24)
     status: VerdictStatus
     allow_buy: bool
@@ -174,11 +146,8 @@ class RiskVerdict(BaseModel):
         return self
 
 
-class BriefCandidate(BaseModel):
+class BriefCandidate(_StrictModel):
     """Single Stage 3 candidate binding audited ledger numbers to skeptic verdict."""
-
-    model_config = _STRICT_CFG
-
     ticker: str = Field(min_length=1, max_length=24)
     action: BriefAction
     ledger: LedgerRow
@@ -199,32 +168,23 @@ class BriefCandidate(BaseModel):
         return self
 
 
-class DiscoveryBrief(BaseModel):
+class DiscoveryBrief(_StrictModel):
     """Stage 3 final structured discovery brief."""
-
-    model_config = _STRICT_CFG
-
     run_id: str = Field(min_length=1, max_length=64)
     preset: PresetId
     candidates: list[BriefCandidate] = Field(default_factory=list)
     generated_at: datetime
 
 
-class KillSwitchResult(BaseModel):
+class KillSwitchResult(_StrictModel):
     """Deterministic kill-switch evaluation output for a single LedgerRow."""
-
-    model_config = _STRICT_CFG
-
     ticker: str = Field(min_length=1, max_length=24)
     passed: bool
     reasons: list[str] = Field(default_factory=list)
 
 
-class CandidateLedger(BaseModel):
+class CandidateLedger(_StrictModel):
     """Immutable, SHA-256 verified candidate ledger produced by Stage 1."""
-
-    model_config = _STRICT_CFG
-
     preset: PresetId
     rows: list[LedgerRow] = Field(default_factory=list)
     rejected: dict[str, str] = Field(default_factory=dict)
@@ -245,22 +205,16 @@ class CandidateLedger(BaseModel):
         return all(row.verify_digest() for row in self.rows)
 
 
-class SearchResultItem(BaseModel):
+class SearchResultItem(_StrictModel):
     """Single Tavily web result wrapped in randomized nonce XML delimiters."""
-
-    model_config = _STRICT_CFG
-
     url: HttpUrl
     title: str = Field(min_length=1, max_length=300)
     raw_snippet: str = Field(min_length=1, max_length=2000)
     wrapped_snippet: str = Field(min_length=1, max_length=3000)
 
 
-class SearchToolResult(BaseModel):
+class SearchToolResult(_StrictModel):
     """Guarded Tavily search outcome enforcing ASI01/ASI02/ASI10 contracts."""
-
-    model_config = _STRICT_CFG
-
     status: Literal["OK", "DUPLICATE_STOP", "BUDGET_EXCEEDED"]
     query: str = Field(min_length=1, max_length=400)
     normalized_query: str = Field(min_length=1, max_length=400)
@@ -273,34 +227,25 @@ class SearchToolResult(BaseModel):
     def _enforce_search_invariants(self) -> SearchToolResult:
         if self.status == "DUPLICATE_STOP":
             if self.message != "DUPLICATE_STOP" or self.results:
-                raise ValueError(
-                    "DUPLICATE_STOP requires message='DUPLICATE_STOP' and empty results"
-                )
+                raise ValueError("DUPLICATE_STOP requires message='DUPLICATE_STOP' and no results")
         elif self.status == "BUDGET_EXCEEDED":
             if self.remaining_budget != 0 or self.results:
                 raise ValueError("BUDGET_EXCEEDED requires remaining_budget=0 and empty results")
         else:
             if not self.nonce:
                 raise ValueError("OK SearchToolResult requires a non-empty nonce")
-            open_tag = f"<web_{self.nonce}>"
-            close_tag = f"</web_{self.nonce}>"
+            open_tag, close_tag = f"<web_{self.nonce}>", f"</web_{self.nonce}>"
             for item in self.results:
-                if not (
-                    item.wrapped_snippet.startswith(open_tag)
-                    and item.wrapped_snippet.endswith(close_tag)
-                ):
+                ws = item.wrapped_snippet
+                if not (ws.startswith(open_tag) and ws.endswith(close_tag)):
                     raise ValueError("wrapped_snippet must be enclosed in <web_{nonce}> tags")
-                inner = item.wrapped_snippet[len(open_tag) : -len(close_tag)]
-                if close_tag.lower() in inner.lower():
+                if close_tag.lower() in ws[len(open_tag) : -len(close_tag)].lower():
                     raise ValueError("Unescaped closing </web_{nonce}> tag inside wrapped_snippet")
         return self
 
 
-class LLMResponse(BaseModel):
+class LLMResponse(_StrictModel):
     """Structured response metadata from the guarded Gemini client."""
-
-    model_config = _STRICT_CFG
-
     text: str
     model_used: str = Field(min_length=1)
     used_backup: bool = False
@@ -308,41 +253,26 @@ class LLMResponse(BaseModel):
     total_attempts: int = Field(ge=1)
 
 
-PipelineEventType = Literal["stage", "ticker", "result", "error", "ping"]
-
-
-class SearchQueryPlan(BaseModel):
+class SearchQueryPlan(_StrictModel):
     """Structured Stage 1/2 search query plan bounded by stage budget."""
-
-    model_config = _STRICT_CFG
-
     queries: list[str] = Field(min_length=1, max_length=6)
     tickers: list[str] = Field(default_factory=list)
 
 
-class Stage1Extraction(BaseModel):
+class Stage1Extraction(_StrictModel):
     """Structured Stage 1 output containing only validated EvidencePack records."""
-
-    model_config = _STRICT_CFG
-
     packs: list[EvidencePack] = Field(default_factory=list)
 
 
-class SynthesisDraft(BaseModel):
+class SynthesisDraft(_StrictModel):
     """Structured Stage 3 narrative draft bound deterministically to LedgerRow & RiskVerdict."""
-
-    model_config = _STRICT_CFG
-
     action: BriefAction
     thesis: str = Field(min_length=1, max_length=1500)
     citations: list[HttpUrl] = Field(min_length=1)
 
 
-class PipelineEvent(BaseModel):
+class PipelineEvent(_StrictModel):
     """Typed live stream event emitted by the 3-stage pipeline and Slice 5 SSE."""
-
-    model_config = _STRICT_CFG
-
     event: PipelineEventType
     run_id: str = Field(min_length=1, max_length=64)
     stage: Literal[1, 2, 3] | None = None
@@ -361,32 +291,19 @@ class PipelineEvent(BaseModel):
         return self
 
 
-RunStatus = Literal["queued", "running", "completed", "failed"]
-
-
-class DiscoverRequest(BaseModel):
+class DiscoverRequest(_StrictModel):
     """Strict POST /discover request payload."""
-
-    model_config = _STRICT_CFG
-
     preset: PresetId
     context: str = Field(default="", max_length=1000)
 
 
-class DiscoverResponse(BaseModel):
+class DiscoverResponse(_StrictModel):
     """Response returned when queuing or deduplicating a discovery run."""
-
-    model_config = _STRICT_CFG
-
     run_id: str = Field(min_length=1, max_length=64)
     preset: PresetId
     status: RunStatus
 
 
-class HealthResponse(BaseModel):
+class HealthResponse(_StrictModel):
     """Response payload for GET /health."""
-
-    model_config = _STRICT_CFG
-
     status: Literal["ok"] = "ok"
-
