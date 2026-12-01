@@ -12,3 +12,8 @@
 - Slice 5: 0 | 0 | 63 passed (ruff + mypy strict + gitleaks + pytest clean; 247/250 diff LOC)
 - Slice 6a: 0 | 0 | 67 passed, 1 skipped (ruff + mypy strict + gitleaks + pytest clean; 41/250 diff LOC; fixed pipeline.py traceback leak)
 - Slice 6b: 0 | 0 | 68 passed, 1 skipped + 1 live NSE smoke passed (ruff + mypy strict + gitleaks clean; 1,449/1,450 core LOC; fixed Gemini response_json_schema)
+
+## Documentation & Release Standard
+- **GitHub Remote:** `https://github.com/AnasSayed27/DiscoveryLens_Core.git` (`main`)
+- **Dependencies:** Exact `==` version pins maintained in `requirements.txt` for reproducible, supply-chain-safe installs
+- **README.md Standard Sections:** Architecture Flow -> Evaluation Metrics & Failure / Abstention Analysis -> Security & Engineering Features -> Quickstart Instructions -> Architecture & Engineering Decisions -> API Usage (`POST /discover` & `GET /stream/{run_id}`) -> Local Development & Verification -> Repository Layout
