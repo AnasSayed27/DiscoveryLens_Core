@@ -99,7 +99,9 @@ class GuardedGeminiClient:
             config = genai_types.GenerateContentConfig(
                 system_instruction=system_instruction,
                 response_mime_type="application/json" if response_schema is not None else None,
-                response_schema=response_schema,
+                response_json_schema=(
+                    response_schema.model_json_schema() if response_schema is not None else None
+                ),
             )
         resp = self._sdk_client.models.generate_content(model=model, contents=prompt, config=config)
         if resp.text is None:
