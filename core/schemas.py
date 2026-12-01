@@ -359,3 +359,34 @@ class PipelineEvent(BaseModel):
         if self.event == "error" and not (self.message and self.message.strip()):
             raise ValueError("error event requires non-empty message")
         return self
+
+
+RunStatus = Literal["queued", "running", "completed", "failed"]
+
+
+class DiscoverRequest(BaseModel):
+    """Strict POST /discover request payload."""
+
+    model_config = _STRICT_CFG
+
+    preset: PresetId
+    context: str = Field(default="", max_length=1000)
+
+
+class DiscoverResponse(BaseModel):
+    """Response returned when queuing or deduplicating a discovery run."""
+
+    model_config = _STRICT_CFG
+
+    run_id: str = Field(min_length=1, max_length=64)
+    preset: PresetId
+    status: RunStatus
+
+
+class HealthResponse(BaseModel):
+    """Response payload for GET /health."""
+
+    model_config = _STRICT_CFG
+
+    status: Literal["ok"] = "ok"
+
