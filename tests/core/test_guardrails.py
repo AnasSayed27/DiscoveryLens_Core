@@ -127,8 +127,10 @@ def _mock_external_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
         def generate_content(
             self, *, model: str, contents: str, config: Any = None
         ) -> SimpleNamespace:
-            schema = getattr(config, "response_schema", None)
-            if schema is SearchQueryPlan:
+            assert getattr(config, "response_schema", None) is None
+            json_schema = getattr(config, "response_json_schema", None)
+            title = json_schema.get("title") if isinstance(json_schema, dict) else None
+            if title == "SearchQueryPlan":
                 if "Stage 2 Skeptic" in contents:
                     return SimpleNamespace(
                         text=json.dumps({"queries": ["ALPHA.NS risk"], "tickers": []})
@@ -136,7 +138,7 @@ def _mock_external_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
                 return SimpleNamespace(
                     text=json.dumps({"queries": ["india supply chain"], "tickers": ["ALPHA.NS"]})
                 )
-            if schema is Stage1Extraction:
+            if title == "Stage1Extraction":
                 return SimpleNamespace(
                     text=json.dumps(
                         {
@@ -162,7 +164,7 @@ def _mock_external_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
                         }
                     )
                 )
-            if schema is RiskVerdict:
+            if title == "RiskVerdict":
                 return SimpleNamespace(
                     text=json.dumps(
                         {
@@ -176,7 +178,7 @@ def _mock_external_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
                         }
                     )
                 )
-            if schema is SynthesisDraft:
+            if title == "SynthesisDraft":
                 return SimpleNamespace(
                     text=json.dumps(
                         {
@@ -186,7 +188,7 @@ def _mock_external_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
                         }
                     )
                 )
-            raise AssertionError(f"Unexpected schema: {schema}")
+            raise AssertionError(f"Unexpected schema: {json_schema}")
 
     class _FakeHttpxClient:
         def __init__(self, timeout: float = 15.0) -> None:

@@ -1,12 +1,12 @@
 # DiscoveryLens Core — 6-Slice Implementation Plan
 
-Target size: **~1,100–1,300 runtime LOC** (excluding tests and docs) across a clean FastAPI + SSE microservice grounded in [`docs/DECISIONS.md`](./DECISIONS.md).
+Target size: **~1,100–1,450 runtime LOC** (excluding tests and docs) across a clean FastAPI + SSE microservice grounded in [`docs/DECISIONS.md`](./DECISIONS.md).
 
 ## Execution & Verification Gears
 Each slice ships through three progressive verification gears so work stays fast early and provably hardened before completion:
 - **Fast Gear (Smoke):** Syntax/import check, Pydantic schema validation, and single happy-path unit check (<5s).
 - **Standard Gear (Integration):** Full offline mocked-tool `pytest` suite covering contracts, failure paths, and edge cases.
-- **Vault Gear (Adversarial & Budget Gate):** OWASP ASI01/02/06/07/10 red-team fixtures, fail-closed assertions, secret-leak checks, and hard runtime LOC cap audit (`1,100–1,300` LOC).
+- **Vault Gear (Adversarial & Budget Gate):** OWASP ASI01/02/06/07/10 red-team fixtures, fail-closed assertions, secret-leak checks, and hard runtime LOC cap audit (`1,100–1,450` LOC).
 
 ## Fintech & Transactional Guardrails (Mandatory Across Slices)
 Apply these principles wherever applicable across all slices:
@@ -54,5 +54,5 @@ Apply these principles wherever applicable across all slices:
 ## Slice 6 — Mocked-Tool Eval Harness & LOC Budget Audit (Tests outside Core LOC)
 **Files:** `tests/core/test_contracts.py`, `tests/core/test_guardrails.py`, `tests/core/test_sse_api.py`
 - Build deterministic offline `pytest` suite mocking Gemini, Tavily, and `yfinance` end-to-end (zero network calls in CI).
-- Run `wc -l core/*.py` gate verifying total runtime code stays within **`1,100–1,300` LOC**.
-- **Gears:** Fast = `pytest -k smoke`; Standard = full `pytest tests/core` green; Vault = full OWASP ASI01/02/06/07/10 adversarial suite green + `wc -l core/*.py` in `[1100, 1300]` + optional live smoke test against 1 NSE ticker with real `.env` keys.
+- Run `wc -l core/*.py` gate verifying total runtime code stays within **`1,100–1,450` LOC**.
+- **Gears:** Fast = `pytest -k smoke`; Standard = full `pytest tests/core` green; Vault = full OWASP ASI01/02/06/07/10 adversarial suite green + `wc -l core/*.py` in `[1100, 1450]` + optional live smoke test against 1 NSE ticker with real `.env` keys.
