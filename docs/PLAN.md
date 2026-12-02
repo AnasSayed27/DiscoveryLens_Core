@@ -56,3 +56,12 @@ Apply these principles wherever applicable across all slices:
 - Build deterministic offline `pytest` suite mocking Gemini, Tavily, and `yfinance` end-to-end (zero network calls in CI).
 - Run `wc -l core/*.py` gate verifying total runtime code stays within **`1,100–1,450` LOC**.
 - **Gears:** Fast = `pytest -k smoke`; Standard = full `pytest tests/core` green; Vault = full OWASP ASI01/02/06/07/10 adversarial suite green + `wc -l core/*.py` in `[1100, 1450]` + optional live smoke test against 1 NSE ticker with real `.env` keys.
+
+---
+
+## Slice 7 — Static UI Viewer, Ticker Normalization & `dislocated_quality` Tuning
+**Files:** `ui/__init__.py`, `ui/app.py`, `ui/index.html`, `tests/ui/test_ui.py`, `core/ledger.py`, `core/presets.py`, `core/pipeline.py`, `tests/core/test_ledger.py`, `tests/core/test_pipeline.py`
+- Wrap `core.app.create_app()` in `create_ui_app()` serving `ui/index.html` at `GET /` with `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY` (zero CORS or `core/app.py` changes).
+- Implement `fetch()` + `ReadableStream` SSE client (`X-API-Key`, `Idempotency-Key`, `Last-Event-ID` **Resume Stream**), responsive 8-metric `LedgerRow` table, red-flag/rationale cards, safe `textContent` DOM rendering, and **Copy / Download JSON**.
+- Normalize `NSE:`/`NSEI:` → `.NS` and `BSE:`/`BOM:` → `.BO`, add bare `.NS`/`.BO` fallback in `screen_candidates()`, and align Stage 1 `EvidencePack` key lookup.
+- Add currency-guarded `ticker.income_stmt` `'EBIT'` fallback (only when `financialCurrency == currency`), loosen `dislocated_quality` gates to `drawdown >= 5%` and `EBIT/EV >= 1.2%`, and expand `seed_tickers` to 12 NSE compounders.

@@ -51,10 +51,10 @@ flowchart LR
 
 | Check / Gate | Scope | Verified Result | Source |
 | :--- | :--- | :--- | :--- |
-| Offline Mocked Eval Suite (`pytest -q`) | Contracts, ledger/kill-switch, Tavily/Gemini guardrails, 3-stage isolation, SSE replay/auth/limits, OWASP ASI01/02/06/07/10 | **68 passed, 1 skipped** (`10.14s`; 0 network calls) | [`tests/core/`](./tests/core) |
+| Offline Mocked Eval Suite (`pytest -q`) | Contracts, ledger/kill-switch, Tavily/Gemini guardrails, 3-stage isolation, SSE replay/auth/limits, UI & normalization | **74 passed, 1 skipped** (`9.62s`; 0 network calls) | [`tests/`](./tests) |
 | Live 1-Stock Integration Smoke (`RUN_LIVE_SMOKE=1`) | Real `.env` Gemini (`response_json_schema`) + Tavily + `yfinance` end-to-end on `TCS.NS` (`supply_chain`) | **1 passed** (`34.57s`) | [`tests/core/test_guardrails.py`](./tests/core/test_guardrails.py) |
-| Static Lint (`ruff check .`) | `E`, `F`, `I`, `B`, `UP`, `S` rules across `core/` + `tests/` | **0 issues** | [`pyproject.toml`](./pyproject.toml) |
-| Strict Type Check (`mypy .`) | `strict = true` across 16 Python source files | **0 errors** | [`pyproject.toml`](./pyproject.toml) |
+| Static Lint (`ruff check .`) | `E`, `F`, `I`, `B`, `UP`, `S` rules across `core/`, `ui/`, `tests/` | **0 issues** | [`pyproject.toml`](./pyproject.toml) |
+| Strict Type Check (`mypy .`) | `strict = true` across 19 Python source files | **0 errors** | [`pyproject.toml`](./pyproject.toml) |
 | Secret Leak Scan (`gitleaks dir` & `gitleaks git`) | Working directory + full git history (23 commits) | **0 leaks found** | [`.gitleaks.toml`](./.gitleaks.toml) |
 | Runtime Code Size (`wc -l core/*.py`) | All runtime modules (excluding tests & docs) | **1,449 / 1,450 LOC** | [`tests/core/test_loc_budget.py`](./tests/core/test_loc_budget.py) |
 
@@ -113,10 +113,11 @@ Backup_MODEL=gemini-3.8-flash
 # STAGE2_SEARCH_CAP=4
 ```
 
-### 3. Run the API Server
+### 3. Run the Web UI + API Server (Recommended)
 ```bash
-uvicorn core.app:create_app --factory --host 127.0.0.1 --port 8000
+uvicorn ui.app:create_ui_app --factory --host 127.0.0.1 --port 8000
 ```
+Open `http://127.0.0.1:8000/` for the live SSE viewer (or `/docs` for Swagger). For API-only mode, run `uvicorn core.app:create_app --factory --host 127.0.0.1 --port 8000`.
 
 ---
 
@@ -230,20 +231,26 @@ discoverylens-core/
 │   ├── config.py            # .env loader, Settings validation & sanitize_error (78 LOC)
 │   ├── schemas.py           # Strict Pydantic v2 contracts & validators (309 LOC)
 │   ├── presets.py           # 3 locked StrategyPreset definitions (83 LOC)
-│   ├── ledger.py            # yfinance metrics, kill-switch & SHA-256 ledger (242 LOC)
+│   ├── ledger.py            # yfinance metrics, ticker norm, EBIT fallback & SHA-256 ledger (262 LOC)
 │   ├── tools.py             # GuardedTavilyClient: ASI01 nonce XML, ASI02 caps, ASI10 dedup (131 LOC)
 │   ├── llm.py               # GuardedGeminiClient: 3 retries, backup failover, json schema (109 LOC)
-│   ├── pipeline.py          # 3-stage isolated pipeline & fail-closed gating (263 LOC)
+│   ├── pipeline.py          # 3-stage isolated pipeline & fail-closed gating (243 LOC)
 │   └── app.py               # FastAPI app, X-API-Key auth, rate limits & resumable SSE (233 LOC)
+├── ui/
+│   ├── __init__.py          # UI package marker (1 LOC)
+│   ├── app.py               # Same-origin static UI wrapper over core.app (27 LOC)
+│   └── index.html           # Self-contained SSE viewer, 8-metric table, Resume & JSON export (179 LOC)
 ├── tests/
-│   └── core/
-│       ├── test_contracts.py    # Schema, config, preset & ASI07 prose injection tests
-│       ├── test_ledger.py       # yfinance metrics, kill-switch & ASI06 tamper tests
-│       ├── test_tools_llm.py    # Tavily ASI01/02/10 & Gemini 429 retry/backup tests
-│       ├── test_pipeline.py     # 3-stage isolation, fail-closed & synthesis tests
-│       ├── test_sse_api.py      # Auth, 5/min rate limit, idempotency, SSE replay & TTL tests
-│       ├── test_guardrails.py   # End-to-end offline evals, OWASP matrix & opt-in live smoke
-│       └── test_loc_budget.py   # Hard core/*.py [1100, 1450] runtime LOC audit
+│   ├── core/
+│   │   ├── test_contracts.py    # Schema, config, preset & ASI07 prose injection tests
+│   │   ├── test_ledger.py       # yfinance metrics, kill-switch, EBIT fallback & ASI06 tests
+│   │   ├── test_tools_llm.py    # Tavily ASI01/02/10 & Gemini 429 retry/backup tests
+│   │   ├── test_pipeline.py     # 3-stage isolation, ticker norm, fail-closed & synthesis tests
+│   │   ├── test_sse_api.py      # Auth, 5/min rate limit, idempotency, SSE replay & TTL tests
+│   │   ├── test_guardrails.py   # End-to-end offline evals, OWASP matrix & opt-in live smoke
+│   │   └── test_loc_budget.py   # Hard core/*.py [1100, 1450] runtime LOC audit
+│   └── ui/
+│       └── test_ui.py           # Static UI headers, markers & API route preservation tests
 ├── docs/
 │   ├── PLAN.md              # 6-slice architecture & verification plan
 │   └── DECISIONS.md         # Locked architectural & security decisions
