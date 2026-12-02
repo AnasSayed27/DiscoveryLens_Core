@@ -564,3 +564,84 @@ def test_vault_gear_stage2_isolation_and_stage3_ledger_truth_and_tamper_abort() 
             llm_client=tamper_client,
             as_of=datetime(2026, 2, 1, 10, 0, tzinfo=UTC),
         )
+
+
+def test_web_first_pipeline_resolves_prefixed_and_bare_indian_tickers_with_packs() -> None:
+    """Prefixed or bare NSE tickers resolve to .NS and still pair EvidencePack in Stage 2/3."""
+    seen_s2_prompts: list[str] = []
+
+    def _gen(
+        _model: str, prompt: str, _sys: str | None, schema: type[BaseModel] | None
+    ) -> str:
+        if schema is SearchQueryPlan:
+            plan = SearchQueryPlan(queries=["India capex PLI"], tickers=["NSE:TEST", "DIXON"])
+            return plan.model_dump_json()
+        if schema is Stage1Extraction:
+            return json.dumps(
+                {
+                    "packs": [
+                        json.loads(_evidence_pack("NSE:TEST").model_dump_json()),
+                        json.loads(_evidence_pack("DIXON").model_dump_json()),
+                    ]
+                }
+            )
+        if schema is RiskVerdict:
+            seen_s2_prompts.append(prompt)
+            ticker = "DIXON.NS" if "DIXON.NS" in prompt else "TEST.NS"
+            return RiskVerdict(
+                ticker=ticker,
+                status="VERIFIED",
+                allow_buy=True,
+                rationale="Verified capex ramp.",
+            ).model_dump_json()
+        if schema is SynthesisDraft:
+            return SynthesisDraft(
+                action="BUY",
+                thesis="Commissioned capacity drives growth.",
+                citations=[HttpUrl("https://example.com/filing")],
+            ).model_dump_json()
+        raise AssertionError(f"Unexpected schema: {schema}")
+
+    brief = run_pipeline(
+        run_id="run-norm-1",
+        preset_id="supply_chain",
+        settings=_test_settings(),
+        llm_client=GuardedGeminiClient(_test_settings(), generate_fn=_gen),
+        search_fn=lambda _q, _m: [
+            {"url": "https://example.com/filing", "title": "Filing", "content": "Capacity up."}
+        ],
+        ticker_factory=_ticker_factory(
+            {
+                "TEST.NS": _FakeTicker(_healthy_info(), [100.0] * 20, [200_000.0] * 20),
+                "DIXON.NS": _FakeTicker(_healthy_info(), [100.0] * 20, [200_000.0] * 20),
+            }
+        ),
+        as_of=datetime(2026, 2, 1, 10, 0, tzinfo=UTC),
+    )
+    assert [c.ticker for c in brief.candidates] == ["TEST.NS", "DIXON.NS"]
+    assert all("EvidencePack: null" not in p for p in seen_s2_prompts)
+
+
+def test_web_first_pipeline_handles_all_unknown_prefixed_tickers_cleanly() -> None:
+    def _gen(
+        _model: str, _p: str, _sys: str | None, schema: type[BaseModel] | None
+    ) -> str:
+        if schema is SearchQueryPlan:
+            return SearchQueryPlan(queries=["India PLI"], tickers=["NSE:MISSING"]).model_dump_json()
+        if schema is Stage1Extraction:
+            pack = json.loads(_evidence_pack("NSE:MISSING").model_dump_json())
+            return json.dumps({"packs": [pack]})
+        raise AssertionError(f"Unexpected schema: {schema}")
+
+    brief = run_pipeline(
+        run_id="run-norm-empty",
+        preset_id="policy_import_substitution",
+        settings=_test_settings(),
+        llm_client=GuardedGeminiClient(_test_settings(), generate_fn=_gen),
+        search_fn=lambda _q, _m: [
+            {"url": "https://example.com/filing", "title": "News", "content": "PLI news."}
+        ],
+        ticker_factory=_ticker_factory({}),
+        as_of=datetime(2026, 2, 1, 10, 0, tzinfo=UTC),
+    )
+    assert brief.candidates == []

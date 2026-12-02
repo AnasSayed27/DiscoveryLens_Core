@@ -14,6 +14,7 @@ from core.ledger import (
     LedgerTamperError,
     build_ledger_row,
     evaluate_kill_switch,
+    normalize_ticker,
     screen_candidates,
     verify_ledger_integrity,
 )
@@ -322,3 +323,34 @@ def test_asi06_tamper_hash_or_missing_digest_aborts_verification() -> None:
     assert ledger.verify_all() is False
     with pytest.raises(LedgerTamperError):
         verify_ledger_integrity(ledger)
+
+
+def test_normalize_ticker_handles_indian_prefixes_and_rejects_empty() -> None:
+    assert normalize_ticker("nse:suryarosni") == "SURYAROSNI.NS"
+    assert normalize_ticker("NSEI:POLYCAB") == "POLYCAB.NS"
+    assert normalize_ticker("bse:500480") == "500480.BO"
+    assert normalize_ticker("AAPL") == "AAPL"
+    assert normalize_ticker("tcs.ns") == "TCS.NS"
+    for bad in ("", "   ", "NSE:", "BSE: "):
+        with pytest.raises(LedgerDataError):
+            normalize_ticker(bad)
+
+
+def test_screen_candidates_normalizes_prefixes_and_falls_back_for_bare_indian_tickers() -> None:
+    base = _nse_ticker_factory()
+
+    def _safe_factory(symbol: str) -> Any:
+        try:
+            return base(symbol)
+        except KeyError:
+            return _FakeTicker(info={}, closes=[], volumes=[], highs=[])
+
+    ledger = screen_candidates(
+        ["NSE:ASIANPAINT", "ASIANPAINT", "AAPL", "NSE:", "UNKNOWN999"],
+        preset="supply_chain",
+        ticker_factory=_safe_factory,
+    )
+    assert [row.ticker for row in ledger.rows] == ["ASIANPAINT.NS", "AAPL"]
+    assert "NSE:" in ledger.rejected
+    assert "UNKNOWN999" in ledger.rejected
+    assert ledger.verify_all() is True
