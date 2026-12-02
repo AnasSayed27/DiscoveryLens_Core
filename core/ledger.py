@@ -43,8 +43,8 @@ class KillSwitchThresholds:
     min_cfo_to_pat: Decimal = Decimal("0.40")
     max_debt_to_equity: Decimal = Decimal("1.20")
     max_trailing_pe: Decimal = Decimal("100")
-    min_drawdown_52w_pct: Decimal = Decimal("10")
-    min_ebit_ev_yield_pct: Decimal = Decimal("1.5")
+    min_drawdown_52w_pct: Decimal = Decimal("5")
+    min_ebit_ev_yield_pct: Decimal = Decimal("1.2")
 
 
 DISLOCATED_QUALITY_THRESHOLDS = KillSwitchThresholds()
@@ -96,9 +96,8 @@ def _compute_debt_to_equity(info: Mapping[str, Any]) -> Decimal:
     equity = _opt_dec(info.get("totalStockholderEquity"), "totalStockholderEquity")
     if debt is not None and equity is not None and equity > 0:
         return _q(debt / equity)
-    dte_pct = _opt_dec(info.get("debtToEquity"), "debtToEquity")
-    if dte_pct is not None and dte_pct >= 0:
-        return _q(dte_pct / Decimal("100"))
+    if (dte := _opt_dec(info.get("debtToEquity"), "debtToEquity")) is not None and dte >= 0:
+        return _q(dte / Decimal("100"))
     raise LedgerDataError("Missing Debt/Equity data")
 
 
@@ -107,15 +106,25 @@ def _compute_roic(info: Mapping[str, Any], ebit: Decimal | None) -> Decimal:
     debt = _opt_dec(info.get("totalDebt"), "totalDebt") or Decimal("0")
     cash = _opt_dec(info.get("totalCash"), "totalCash") or Decimal("0")
     if ebit is not None and equity is not None:
-        invested = equity + debt - cash if (equity + debt - cash) > 0 else equity + debt
-        if invested > 0:
-            tax_raw = _opt_dec(info.get("effectiveTaxRate"), "effectiveTaxRate")
-            tax = tax_raw if (tax_raw is not None and 0 <= tax_raw <= 1) else _DEFAULT_TAX_RATE
-            return _q((ebit * (Decimal("1") - tax) / invested) * Decimal("100"))
-    roe = _opt_dec(info.get("returnOnEquity"), "returnOnEquity")
-    if roe is not None:
+        inv = equity + debt - cash if (equity + debt - cash) > 0 else equity + debt
+        if inv > 0:
+            tr = _opt_dec(info.get("effectiveTaxRate"), "effectiveTaxRate")
+            tax = tr if (tr is not None and 0 <= tr <= 1) else _DEFAULT_TAX_RATE
+            return _q((ebit * (Decimal("1") - tax) / inv) * Decimal("100"))
+    if (roe := _opt_dec(info.get("returnOnEquity"), "returnOnEquity")) is not None:
         return _q(roe * Decimal("100"))
     raise LedgerDataError("Missing ROIC/ROE inputs")
+
+
+def _fallback_ebit(obj: Any, info: Mapping[str, Any], currency: Currency) -> Decimal | None:
+    fin_cur = str(info.get("financialCurrency") or "").strip().upper()
+    if fin_cur and fin_cur != currency:
+        return None
+    inc = getattr(obj, "income_stmt", None)
+    if inc is None or getattr(inc, "empty", True) or "EBIT" not in getattr(inc, "index", ()):
+        return None
+    series = inc.loc["EBIT"].dropna()
+    return _opt_dec(series.iloc[0], "ebit") if not series.empty else None
 
 
 def _build_from_ticker(symbol: str, obj: Any, as_of: datetime) -> tuple[LedgerRow, str | None]:
@@ -123,26 +132,23 @@ def _build_from_ticker(symbol: str, obj: Any, as_of: datetime) -> tuple[LedgerRo
     if not isinstance(info, Mapping) or not info:
         raise LedgerDataError(f"Missing yfinance info for {symbol}")
     currency, divisor = _resolve_currency(symbol, info)
-    cfo = _to_dec(info.get("operatingCashflow"), "operatingCashflow")
-    pat = _to_dec(info.get("netIncomeToCommon"), "netIncomeToCommon")
+    g = info.get
+    cfo = _to_dec(g("operatingCashflow"), "operatingCashflow")
+    pat = _to_dec(g("netIncomeToCommon"), "netIncomeToCommon")
     if pat == 0:
         raise LedgerDataError(f"Zero net income for {symbol}")
-    ebit_raw = info.get("ebit") if info.get("ebit") is not None else info.get("operatingIncome")
-    ebit = _opt_dec(ebit_raw, "ebit")
-    raw_px = info.get("currentPrice")
-    price = _opt_dec(raw_px if raw_px is not None else info.get("regularMarketPrice"), "price")
-    high_52w = _opt_dec(info.get("fiftyTwoWeekHigh"), "fiftyTwoWeekHigh")
-    drawdown = (
-        _q(max(Decimal("0"), ((high_52w - price) / high_52w) * Decimal("100")))
-        if (price and high_52w and high_52w > 0 and price > 0)
-        else None
-    )
-    ev = _opt_dec(info.get("enterpriseValue"), "enterpriseValue")
-    ebit_yield = _q((ebit / ev) * Decimal("100")) if (ebit is not None and ev and ev > 0) else None
+    ebit_raw = g("ebit") if g("ebit") is not None else g("operatingIncome")
+    ebit = _opt_dec(ebit_raw, "ebit") or _fallback_ebit(obj, info, currency)
+    price = _opt_dec(g("currentPrice") or g("regularMarketPrice"), "price")
+    high_52w = _opt_dec(g("fiftyTwoWeekHigh"), "fiftyTwoWeekHigh")
+    dd = _q(max(Decimal("0"), ((high_52w - price) / high_52w) * Decimal("100"))) if (
+        price and high_52w and high_52w > 0 and price > 0) else None
+    ev = _opt_dec(g("enterpriseValue"), "enterpriseValue")
+    ey = _q((ebit / ev) * Decimal("100")) if (ebit is not None and ev and ev > 0) else None
     row = LedgerRow(
-        ticker=symbol, currency=currency, drawdown_52w_pct=drawdown, ebit_ev_yield_pct=ebit_yield,
-        mcap_cr=_q(_to_dec(info.get("marketCap"), "marketCap") / divisor),
-        trailing_pe=_q(_to_dec(info.get("trailingPE"), "trailingPE")),
+        ticker=symbol, currency=currency, drawdown_52w_pct=dd, ebit_ev_yield_pct=ey,
+        mcap_cr=_q(_to_dec(g("marketCap"), "marketCap") / divisor),
+        trailing_pe=_q(_to_dec(g("trailingPE"), "trailingPE")),
         roic_pct=_compute_roic(info, ebit), cfo_to_pat=_q(cfo / pat),
         debt_to_equity=_compute_debt_to_equity(info),
         adtv_20d_cr=_compute_adtv(obj, divisor, symbol), as_of=as_of,
@@ -197,30 +203,24 @@ def evaluate_kill_switch(
     """Apply fail-closed quantitative kill-switch only for dislocated_quality."""
     if not get_preset(preset).require_dislocation:
         return KillSwitchResult(ticker=row.ticker, passed=True, reasons=[])
-
-    t = DISLOCATED_QUALITY_THRESHOLDS
-    reasons: list[str] = []
+    t, reasons = DISLOCATED_QUALITY_THRESHOLDS, []
     if sector and any(kw in sector.lower() for kw in _FINANCIAL_KEYWORDS):
         reasons.append(f"excluded financial sector ({sector})")
     min_mcap = t.min_mcap_inr_cr if row.currency == "INR" else t.min_mcap_usd_m
     min_adtv = t.min_adtv_inr_cr if row.currency == "INR" else t.min_adtv_usd_m
     for name, val, floor in (
-        ("mcap_cr", row.mcap_cr, min_mcap),
-        ("adtv_20d_cr", row.adtv_20d_cr, min_adtv),
-        ("roic_pct", row.roic_pct, t.min_roic_pct),
-        ("cfo_to_pat", row.cfo_to_pat, t.min_cfo_to_pat),
+        ("mcap_cr", row.mcap_cr, min_mcap), ("cfo_to_pat", row.cfo_to_pat, t.min_cfo_to_pat),
+        ("adtv_20d_cr", row.adtv_20d_cr, min_adtv), ("roic_pct", row.roic_pct, t.min_roic_pct),
         ("drawdown_52w_pct", row.drawdown_52w_pct, t.min_drawdown_52w_pct),
         ("ebit_ev_yield_pct", row.ebit_ev_yield_pct, t.min_ebit_ev_yield_pct),
     ):
-        if val is None:
-            reasons.append(f"{name} is None")
-        elif val < floor:
-            reasons.append(f"{name} {val} < {floor}")
+        if val is None or val < floor:
+            reasons.append(f"{name} is None" if val is None else f"{name} {val} < {floor}")
     if row.debt_to_equity > t.max_debt_to_equity:
         reasons.append(f"debt_to_equity {row.debt_to_equity} > {t.max_debt_to_equity}")
     if row.trailing_pe <= 0 or row.trailing_pe > t.max_trailing_pe:
         reasons.append(f"trailing_pe {row.trailing_pe} out of (0, {t.max_trailing_pe}]")
-    return KillSwitchResult(ticker=row.ticker, passed=(len(reasons) == 0), reasons=reasons)
+    return KillSwitchResult(ticker=row.ticker, passed=(not reasons), reasons=reasons)
 
 
 def screen_candidates(

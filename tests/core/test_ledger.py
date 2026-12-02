@@ -184,8 +184,8 @@ def _sealed_row(**overrides: Any) -> LedgerRow:
         "cfo_to_pat": Decimal("0.40"),
         "debt_to_equity": Decimal("1.20"),
         "adtv_20d_cr": Decimal("2"),
-        "drawdown_52w_pct": Decimal("10"),
-        "ebit_ev_yield_pct": Decimal("1.5"),
+        "drawdown_52w_pct": Decimal("5"),
+        "ebit_ev_yield_pct": Decimal("1.2"),
         "as_of": datetime(2026, 2, 1, 10, 0, tzinfo=UTC),
     }
     base.update(overrides)
@@ -237,8 +237,8 @@ def test_dislocated_quality_kill_switch_accepts_boundary_passing_row() -> None:
         ({"debt_to_equity": Decimal("1.21")}, "Industrials"),
         ({"trailing_pe": Decimal("0")}, "Industrials"),
         ({"trailing_pe": Decimal("100.01")}, "Industrials"),
-        ({"drawdown_52w_pct": Decimal("9.99")}, "Industrials"),
-        ({"ebit_ev_yield_pct": Decimal("1.49")}, "Industrials"),
+        ({"drawdown_52w_pct": Decimal("4.99")}, "Industrials"),
+        ({"ebit_ev_yield_pct": Decimal("1.19")}, "Industrials"),
     ],
 )
 def test_dislocated_quality_kill_switch_fails_closed(
@@ -354,3 +354,57 @@ def test_screen_candidates_normalizes_prefixes_and_falls_back_for_bare_indian_ti
     assert "NSE:" in ledger.rejected
     assert "UNKNOWN999" in ledger.rejected
     assert ledger.verify_all() is True
+
+
+class _FakeEbitSeries:
+    def __init__(self, values: list[float]) -> None:
+        self._values = values
+        self.empty = len(values) == 0
+
+    def dropna(self) -> _FakeEbitSeries:
+        return _FakeEbitSeries([v for v in self._values if v is not None])
+
+    @property
+    def iloc(self) -> list[float]:
+        return self._values
+
+
+class _FakeLoc:
+    def __init__(self, row: _FakeEbitSeries) -> None:
+        self._row = row
+
+    def __getitem__(self, key: str) -> _FakeEbitSeries:
+        assert key == "EBIT"
+        return self._row
+
+
+class _FakeIncomeStmt:
+    def __init__(self, values: list[float]) -> None:
+        self.index = ["EBIT"]
+        self.empty = False
+        self.loc = _FakeLoc(_FakeEbitSeries(values))
+
+
+def test_income_stmt_ebit_fallback_and_currency_guard() -> None:
+    base = _nse_ticker_factory()("ASIANPAINT.NS")
+    info_inr = {**base.info, "ebit": None, "operatingIncome": None, "financialCurrency": "INR"}
+    t_inr = _FakeTicker(
+        info=info_inr,
+        closes=base._history._data["Close"]._values,
+        volumes=base._history._data["Volume"]._values,
+        highs=base._history._data["High"]._values,
+    )
+    t_inr.income_stmt = _FakeIncomeStmt([5_100 * 10_000_000.0])  # type: ignore[attr-defined]
+    row_inr = build_ledger_row("ASIANPAINT.NS", ticker_factory=lambda _s: t_inr)
+    assert row_inr.ebit_ev_yield_pct == Decimal("2")
+
+    info_usd = {**info_inr, "financialCurrency": "USD", "returnOnEquity": 0.20}
+    t_usd = _FakeTicker(
+        info=info_usd,
+        closes=base._history._data["Close"]._values,
+        volumes=base._history._data["Volume"]._values,
+        highs=base._history._data["High"]._values,
+    )
+    t_usd.income_stmt = _FakeIncomeStmt([5_100.0])  # type: ignore[attr-defined]
+    row_usd = build_ledger_row("ASIANPAINT.NS", ticker_factory=lambda _s: t_usd)
+    assert row_usd.ebit_ev_yield_pct is None

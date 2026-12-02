@@ -18,9 +18,9 @@ PRESETS: Mapping[PresetId, StrategyPreset] = MappingProxyType(
             search_focus=(
                 "High-ROIC non-financial compounders at 52-week drawdown with strong cash flow"
             ),
-            seed_tickers=(
-                "TCS.NS", "INFY.NS", "PIDILITIND.NS", "ASIANPAINT.NS", "TITAN.NS", "NESTLEIND.NS"
-            ),
+            seed_tickers=("TCS.NS", "INFY.NS", "PIDILITIND.NS", "ASIANPAINT.NS", "TITAN.NS",
+                          "NESTLEIND.NS", "ITC.NS", "HINDUNILVR.NS", "SUNPHARMA.NS", "BRITANNIA.NS",
+                          "MARUTI.NS", "DIVISLAB.NS"),
             gather_guidance=(
                 "Diagnose the 52-week drawdown cause via filings and concalls; prioritize "
                 "concrete operational inflection (margin, volume, or inventory normalization) "
