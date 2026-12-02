@@ -20,6 +20,7 @@ _USD_MILLION = Decimal("1000000")
 _QUANT_DEC = Decimal("0.0001")
 _DEFAULT_TAX_RATE = Decimal("0.25")
 _FINANCIAL_KEYWORDS = ("financial", "bank", "insurance", "nbfc", "lending", "credit")
+_EXCHANGE_SUFFIX = {"NSE": ".NS", "NSEI": ".NS", "BSE": ".BO", "BOM": ".BO"}
 
 
 class LedgerDataError(ValueError):
@@ -139,34 +140,54 @@ def _build_from_ticker(symbol: str, obj: Any, as_of: datetime) -> tuple[LedgerRo
     ev = _opt_dec(info.get("enterpriseValue"), "enterpriseValue")
     ebit_yield = _q((ebit / ev) * Decimal("100")) if (ebit is not None and ev and ev > 0) else None
     row = LedgerRow(
-        ticker=symbol,
-        currency=currency,
+        ticker=symbol, currency=currency, drawdown_52w_pct=drawdown, ebit_ev_yield_pct=ebit_yield,
         mcap_cr=_q(_to_dec(info.get("marketCap"), "marketCap") / divisor),
         trailing_pe=_q(_to_dec(info.get("trailingPE"), "trailingPE")),
-        roic_pct=_compute_roic(info, ebit),
-        cfo_to_pat=_q(cfo / pat),
+        roic_pct=_compute_roic(info, ebit), cfo_to_pat=_q(cfo / pat),
         debt_to_equity=_compute_debt_to_equity(info),
-        adtv_20d_cr=_compute_adtv(obj, divisor, symbol),
-        drawdown_52w_pct=drawdown,
-        ebit_ev_yield_pct=ebit_yield,
-        as_of=as_of,
+        adtv_20d_cr=_compute_adtv(obj, divisor, symbol), as_of=as_of,
     )
     sector = str(info["sector"]).strip() if info.get("sector") is not None else None
     return row.model_copy(update={"sha256": row.compute_digest()}), sector
 
 
+def normalize_ticker(raw: str) -> str:
+    """Normalize NSE:/BSE: exchange prefixes into Yahoo Finance ticker suffixes."""
+    symbol = raw.strip().upper()
+    if ":" in symbol:
+        prefix, _, code = symbol.partition(":")
+        code = code.strip()
+        if prefix in _EXCHANGE_SUFFIX:
+            if not code:
+                raise LedgerDataError(f"Empty ticker symbol after prefix {prefix}:")
+            sfx = _EXCHANGE_SUFFIX[prefix]
+            return code if code.endswith((".NS", ".BO")) else f"{code}{sfx}"
+    if not symbol:
+        raise LedgerDataError("Ticker symbol must not be empty")
+    return symbol
+
+
+def _resolve_ticker(
+    symbol: str, factory: Callable[[str], Any], stamp: datetime
+) -> tuple[LedgerRow, str | None]:
+    cands = (symbol, f"{symbol}.NS", f"{symbol}.BO") if "." not in symbol else (symbol,)
+    last_exc: Exception = LedgerDataError(f"Unable to resolve {symbol}")
+    for cand in cands:
+        try:
+            return _build_from_ticker(cand, factory(cand), stamp)
+        except (LedgerDataError, ValidationError) as exc:
+            last_exc = exc
+    raise last_exc
+
+
 def build_ledger_row(
-    ticker: str,
-    *,
-    ticker_factory: Callable[[str], Any] | None = None,
+    ticker: str, *, ticker_factory: Callable[[str], Any] | None = None,
     as_of: datetime | None = None,
 ) -> LedgerRow:
     """Fetch yfinance data for ticker and return a SHA-256 sealed frozen LedgerRow."""
-    symbol = ticker.strip().upper()
-    if not symbol:
-        raise LedgerDataError("Ticker symbol must not be empty")
-    factory = ticker_factory or yf.Ticker
-    row, _ = _build_from_ticker(symbol, factory(symbol), as_of or datetime.now(UTC))
+    row, _ = _resolve_ticker(
+        normalize_ticker(ticker), ticker_factory or yf.Ticker, as_of or datetime.now(UTC)
+    )
     return row
 
 
@@ -203,33 +224,32 @@ def evaluate_kill_switch(
 
 
 def screen_candidates(
-    tickers: Sequence[str],
-    *,
-    preset: PresetId,
-    ticker_factory: Callable[[str], Any] | None = None,
-    as_of: datetime | None = None,
+    tickers: Sequence[str], *, preset: PresetId,
+    ticker_factory: Callable[[str], Any] | None = None, as_of: datetime | None = None,
 ) -> CandidateLedger:
     """Build sealed CandidateLedger across tickers, gating dislocated_quality fail-closed."""
-    cfg = get_preset(preset)
-    factory = ticker_factory or yf.Ticker
-    stamp = as_of or datetime.now(UTC)
-    rows: list[LedgerRow] = []
-    rejected: dict[str, str] = {}
-    seen: set[str] = set()
+    cfg, factory = get_preset(preset), ticker_factory or yf.Ticker
+    stamp, rows, rejected, seen = as_of or datetime.now(UTC), [], {}, set()
     for raw in tickers:
-        symbol = raw.strip().upper()
-        if not symbol or symbol in seen:
+        key = raw.strip().upper()
+        if not key or key in seen:
             continue
-        seen.add(symbol)
         try:
-            row, sector = _build_from_ticker(symbol, factory(symbol), stamp)
+            symbol = normalize_ticker(raw)
+            if symbol in seen:
+                continue
+            seen.add(symbol)
+            row, sector = _resolve_ticker(symbol, factory, stamp)
         except (LedgerDataError, ValidationError) as exc:
-            rejected[symbol] = str(exc)
+            rejected[key] = str(exc)
             continue
+        if row.ticker in seen and row.ticker != symbol:
+            continue
+        seen.add(row.ticker)
         if cfg.require_dislocation:
             verdict = evaluate_kill_switch(row, preset=preset, sector=sector)
             if not verdict.passed:
-                rejected[symbol] = "; ".join(verdict.reasons)
+                rejected[row.ticker] = "; ".join(verdict.reasons)
                 continue
         rows.append(row)
     return CandidateLedger(preset=preset, rows=rows, rejected=rejected)

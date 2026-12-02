@@ -11,13 +11,19 @@ from pydantic import BaseModel, ValidationError
 
 from core import schemas as sc
 from core.config import Settings, sanitize_error
-from core.ledger import screen_candidates, verify_ledger_integrity
+from core.ledger import (
+    LedgerDataError,
+    normalize_ticker,
+    screen_candidates,
+    verify_ledger_integrity,
+)
 from core.llm import GuardedGeminiClient
 from core.presets import get_preset
 from core.tools import GuardedTavilyClient, SearchFn
 
 _STAGE1_SYS = (
     "Stage 1 Gatherer: return ONLY typed facts and raw quoted URL snippets. "
+    "Use Yahoo Finance symbols (.NS for NSE, .BO for BSE; never NSE:/BSE: prefixes). "
     "Zero recommendations or summary prose. Spread queries across distinct angles."
 )
 _STAGE2_SYS = (
@@ -70,35 +76,30 @@ def _run_search_plan(
     return plan, results
 
 
+def _norm_key(raw: str) -> str:
+    try:
+        return normalize_ticker(raw)
+    except LedgerDataError:
+        return raw.strip().upper()
+
+
 def _extract_packs(
     llm: GuardedGeminiClient, preset_id: sc.PresetId, scope: str, web: list[sc.SearchToolResult]
 ) -> dict[str, sc.EvidencePack]:
-    prompt = (
-        f"Extract Stage1Extraction for {scope} (preset={preset_id}) "
-        f"strictly from:\n{_snippets(web)}"
-    )
+    prompt = f"Extract Stage1Extraction ({scope}, {preset_id}) strictly from:\n{_snippets(web)}"
     ext = _ask(llm, prompt, _STAGE1_SYS, sc.Stage1Extraction)
-    return {p.ticker.strip().upper(): p for p in ext.packs}
+    return {_norm_key(p.ticker): p for p in ext.packs}
 
 
 def _emit_tickers(on_event: EventCb, run_id: str, ledger: sc.CandidateLedger) -> None:
     for row in ledger.rows:
-        _emit(
-            on_event,
-            sc.PipelineEvent(event="ticker", run_id=run_id, stage=1, ticker=row.ticker),
-        )
+        _emit(on_event, sc.PipelineEvent(event="ticker", run_id=run_id, stage=1, ticker=row.ticker))
 
 
 def _stage1_gather(
-    run_id: str,
-    preset: sc.StrategyPreset,
-    settings: Settings,
-    context: str,
-    llm: GuardedGeminiClient,
-    search_fn: SearchFn | None,
-    ticker_factory: Callable[[str], Any] | None,
-    on_event: EventCb,
-    stamp: datetime,
+    run_id: str, preset: sc.StrategyPreset, settings: Settings, context: str,
+    llm: GuardedGeminiClient, search_fn: SearchFn | None,
+    ticker_factory: Callable[[str], Any] | None, on_event: EventCb, stamp: datetime,
 ) -> tuple[sc.CandidateLedger, dict[str, sc.EvidencePack]]:
     _emit_stage(on_event, run_id, 1, "Stage 1: Gather")
     tavily = GuardedTavilyClient.for_stage(settings, stage=1, search_fn=search_fn)
@@ -125,22 +126,20 @@ def _stage1_gather(
     plan, web = _run_search_plan(llm, tavily, q_prompt, _STAGE1_SYS)
     packs = _extract_packs(llm, preset.id, "NSE/BSE/US candidates", web)
     cands = list(dict.fromkeys([*packs.keys(), *(t.strip().upper() for t in plan.tickers if t)]))
-    ledger = screen_candidates(
-        cands, preset=preset.id, ticker_factory=ticker_factory, as_of=stamp
-    )
+    ledger = screen_candidates(cands, preset=preset.id, ticker_factory=ticker_factory, as_of=stamp)
+    for row in ledger.rows:
+        if row.ticker not in packs and "." in row.ticker:
+            bare = row.ticker.rsplit(".", 1)[0]
+            if bare in packs:
+                packs[row.ticker] = packs[bare]
     _emit_tickers(on_event, run_id, ledger)
     return ledger, packs
 
 
 def _stage2_skeptic(
-    run_id: str,
-    preset: sc.StrategyPreset,
-    settings: Settings,
-    ledger: sc.CandidateLedger,
-    packs: Mapping[str, sc.EvidencePack],
-    llm: GuardedGeminiClient,
-    search_fn: SearchFn | None,
-    on_event: EventCb,
+    run_id: str, preset: sc.StrategyPreset, settings: Settings, ledger: sc.CandidateLedger,
+    packs: Mapping[str, sc.EvidencePack], llm: GuardedGeminiClient,
+    search_fn: SearchFn | None, on_event: EventCb,
 ) -> dict[str, sc.RiskVerdict]:
     _emit_stage(on_event, run_id, 2, "Stage 2: Skeptic")
     if not ledger.rows:
@@ -172,27 +171,17 @@ def _stage2_skeptic(
             except (ValidationError, json.JSONDecodeError):
                 continue
         verdicts[row.ticker] = verdict or sc.RiskVerdict(
-            ticker=row.ticker,
-            status="UNVERIFIED",
-            allow_buy=False,
+            ticker=row.ticker, status="UNVERIFIED", allow_buy=False,
             red_flags=["Stage 2 RiskVerdict schema validation failed after retry"],
-            disconfirming_evidence=[],
-            disconfirming_urls=[],
             rationale="Fail-closed: Stage 2 output failed validation; BUY blocked.",
         )
     return verdicts
 
 
 def run_stage3_synthesize(
-    *,
-    run_id: str,
-    preset_id: sc.PresetId,
-    ledger: sc.CandidateLedger,
-    packs: Mapping[str, sc.EvidencePack],
-    verdicts: Mapping[str, sc.RiskVerdict],
-    llm_client: GuardedGeminiClient,
-    on_event: EventCb = None,
-    as_of: datetime | None = None,
+    *, run_id: str, preset_id: sc.PresetId, ledger: sc.CandidateLedger,
+    packs: Mapping[str, sc.EvidencePack], verdicts: Mapping[str, sc.RiskVerdict],
+    llm_client: GuardedGeminiClient, on_event: EventCb = None, as_of: datetime | None = None,
 ) -> sc.DiscoveryBrief:
     """Verify ledger SHA-256 integrity and synthesize final DiscoveryBrief."""
     _emit_stage(on_event, run_id, 3, "Stage 3: Synthesize")
@@ -200,8 +189,7 @@ def run_stage3_synthesize(
     stamp = as_of or datetime.now(UTC)
     candidates: list[sc.BriefCandidate] = []
     for row in ledger.rows:
-        verdict = verdicts[row.ticker]
-        pack = packs.get(row.ticker)
+        verdict, pack = verdicts[row.ticker], packs.get(row.ticker)
         s_prompt = (
             f"Synthesize brief for {row.ticker}.\n"
             f"AUTHORITATIVE LedgerRow (only valid financial numbers): {row.model_dump_json()}\n"
@@ -214,12 +202,10 @@ def run_stage3_synthesize(
             action = "UNVERIFIED"
         elif action == "BUY" and (not verdict.allow_buy or verdict.status == "REJECT"):
             action = "PASS" if verdict.status == "REJECT" else "WATCH"
-        candidates.append(
-            sc.BriefCandidate(
-                ticker=row.ticker, action=action, ledger=row, verdict=verdict,
-                thesis=draft.thesis, citations=draft.citations,
-            )
-        )
+        candidates.append(sc.BriefCandidate(
+            ticker=row.ticker, action=action, ledger=row, verdict=verdict,
+            thesis=draft.thesis, citations=draft.citations,
+        ))
     brief = sc.DiscoveryBrief(
         run_id=run_id, preset=preset_id, candidates=candidates, generated_at=stamp
     )
@@ -228,15 +214,9 @@ def run_stage3_synthesize(
 
 
 def run_pipeline(
-    *,
-    run_id: str,
-    preset_id: sc.PresetId,
-    settings: Settings,
-    context: str = "",
-    llm_client: GuardedGeminiClient | None = None,
-    search_fn: SearchFn | None = None,
-    ticker_factory: Callable[[str], Any] | None = None,
-    on_event: EventCb = None,
+    *, run_id: str, preset_id: sc.PresetId, settings: Settings, context: str = "",
+    llm_client: GuardedGeminiClient | None = None, search_fn: SearchFn | None = None,
+    ticker_factory: Callable[[str], Any] | None = None, on_event: EventCb = None,
     as_of: datetime | None = None,
 ) -> sc.DiscoveryBrief:
     """Execute the isolated 3-stage discovery pipeline end-to-end."""
