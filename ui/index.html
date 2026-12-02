@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DiscoveryLens Core</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f1f5f9; --border:#334155; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; }
+    * { box-sizing:border-box; }
+    body { margin:0; font:14px/1.5 system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
+    main { max-width:1080px; margin:0 auto; padding:1rem; display:grid; gap:1rem; }
+    .panel,.cand { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:1rem; }
+    .row { display:flex; flex-wrap:wrap; gap:.6rem; align-items:center; }
+    .between { justify-content:space-between; }
+    h1,h2,h3 { margin:0 0 .5rem; }
+    label { font-size:12px; color:var(--muted); display:grid; gap:.25rem; flex:1 1 200px; }
+    input,select,textarea,button { font:inherit; border-radius:7px; border:1px solid var(--border); padding:.5rem .65rem; background:#0b1220; color:var(--text); }
+    textarea { resize:vertical; min-height:54px; }
+    button { cursor:pointer; background:#0284c7; border-color:#0369a1; font-weight:600; }
+    button.sec { background:#1e293b; border-color:var(--border); }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    .badge { display:inline-block; padding:.15rem .5rem; border-radius:999px; font-size:12px; font-weight:600; border:1px solid var(--border); }
+    .BUY,.VERIFIED,.ok { color:var(--ok); border-color:var(--ok); }
+    .WATCH,.CAUTION,.warn { color:var(--warn); border-color:var(--warn); }
+    .PASS,.REJECT,.UNVERIFIED,.bad { color:var(--bad); border-color:var(--bad); }
+    .chips { display:flex; flex-wrap:wrap; gap:.4rem; margin:.4rem 0; }
+    .chip { background:#0b1220; border:1px solid var(--border); border-radius:6px; padding:.2rem .5rem; font-size:12px; }
+    .log { background:#0b1220; border:1px solid var(--border); border-radius:8px; padding:.6rem; max-height:140px; overflow:auto; font:12px/1.4 ui-monospace,monospace; white-space:pre-wrap; }
+    .err { color:#fecaca; background:#450a0a; border:1px solid var(--bad); border-radius:8px; padding:.55rem .75rem; }
+    .table-wrapper { overflow:auto; max-inline-size:100%; border:1px solid var(--border); border-radius:8px; container-type:inline-size; margin:.6rem 0; }
+    table { width:100%; border-collapse:separate; border-spacing:0; font-size:13px; }
+    th,td { padding:.45rem .6rem; border-bottom:1px solid var(--border); text-align:right; white-space:nowrap; }
+    th:first-child,td:first-child { text-align:left; }
+    thead th { position:sticky; inset-block-start:0; background:#0b1220; color:var(--muted); font-size:12px; }
+    @container (width < 600px) { table,thead,tbody,tr,th,td { display:block; text-align:left; } thead { display:none; } td::before { content:attr(data-label) ": "; color:var(--muted); font-weight:600; } }
+    .flags { background:#2a1215; border:1px solid #7f1d1d; border-radius:8px; padding:.6rem .8rem; margin:.6rem 0; }
+    .flags ul,.cites { margin:.3rem 0 0 1.1rem; padding:0; }
+    a { color:var(--accent); } .hidden { display:none; }
+  </style>
+</head>
+<body>
+<main>
+  <section class="panel">
+    <div class="row between"><h1>DiscoveryLens Core</h1><span id="health" class="badge">checking...</span></div>
+    <form id="run-form" class="row">
+      <label>X-API-Key<input id="api-key" type="password" placeholder="DISCOVERY_API_KEY" required /></label>
+      <label>Preset<select id="preset">
+        <option value="dislocated_quality">Dislocated Quality (quant-first)</option>
+        <option value="policy_import_substitution">Policy &amp; Import Substitution</option>
+        <option value="supply_chain">Supply Chain Shift</option>
+      </select></label>
+      <label style="flex:2 1 320px">Context (optional)<textarea id="context" maxlength="1000" placeholder="e.g. Focus on industrial compounders"></textarea></label>
+      <div class="row" style="width:100%">
+        <button id="start-btn" type="submit">Run Discovery</button>
+        <button id="resume-btn" type="button" class="sec" disabled>Resume Stream</button>
+        <span id="run-meta" class="chip hidden"></span>
+      </div>
+    </form>
+  </section>
+  <section id="stream-panel" class="panel hidden">
+    <div class="row between"><h2>Live Stream</h2><span id="stage-badge" class="badge">idle</span></div>
+    <div id="err-box" class="err hidden"></div><div id="tickers" class="chips"></div><div id="log" class="log"></div>
+  </section>
+  <section id="result-panel" class="panel hidden">
+    <div class="row between">
+      <h2>Discovery Brief</h2>
+      <div class="row"><button id="copy-btn" type="button" class="sec">Copy JSON</button><button id="dl-btn" type="button" class="sec">Download JSON</button></div>
+    </div>
+    <div id="cards" style="display:grid;gap:1rem;margin-top:.6rem"></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id), S = sessionStorage;
+const metrics = [["mcap_cr","MCap (Cr)"],["trailing_pe","P/E"],["roic_pct","ROIC %"],["cfo_to_pat","CFO/PAT"],["debt_to_equity","D/E"],["adtv_20d_cr","ADTV 20D"],["drawdown_52w_pct","52W DD %"],["ebit_ev_yield_pct","EBIT/EV %"]];
+const state = { runId: S.getItem("dl_run") || "", lastId: S.getItem("dl_eid") || "0", brief: null, ctrl: null };
+$("api-key").value = S.getItem("dl_key") || "";
+$("api-key").addEventListener("input", (e) => S.setItem("dl_key", e.target.value));
+const el = (tag, cls, txt) => { const n = document.createElement(tag); if (cls) n.className = cls; if (txt !== undefined) n.textContent = String(txt); return n; };
+const safeLink = (raw) => { try { const u = new URL(raw); if (u.protocol !== "http:" && u.protocol !== "https:") return null; const a = el("a", "", u.href); a.href = u.href; a.target = "_blank"; a.rel = "noopener noreferrer"; return a; } catch { return null; } };
+const showErr = (m) => { $("err-box").textContent = m; $("err-box").classList.toggle("hidden", !m); };
+const logLine = (t) => { $("log").textContent += `[${new Date().toLocaleTimeString()}] ${t}\n`; $("log").scrollTop = 9e9; };
+const setBadge = (id, cls, txt) => { $(id).className = `badge ${cls}`; $(id).textContent = txt; };
+const syncMeta = (streaming = false) => {
+  $("resume-btn").disabled = streaming || !state.runId;
+  $("run-meta").classList.toggle("hidden", !state.runId);
+  $("run-meta").textContent = state.runId ? `run: ${state.runId.slice(0,10)}… | last-id: ${state.lastId}` : "";
+};
+const checkHealth = () => fetch("/health").then((r) => setBadge("health", r.ok ? "ok" : "bad", r.ok ? "API online" : `HTTP ${r.status}`)).catch(() => setBadge("health", "bad", "offline"));
+function renderBrief(brief) {
+  state.brief = brief; $("result-panel").classList.remove("hidden");
+  const cards = $("cards"); cards.replaceChildren();
+  if (!brief.candidates?.length) { cards.append(el("p", "", "No candidates passed screening.")); return; }
+  for (const c of brief.candidates) {
+    const card = el("article", "cand"), hdr = el("div", "row between"), badges = el("div", "row");
+    badges.append(el("span", `badge ${c.action}`, c.action), el("span", `badge ${c.verdict.status}`, `Skeptic: ${c.verdict.status}`), el("span", "badge", c.ledger.currency));
+    hdr.append(el("h3", "", c.ticker), badges); card.append(hdr, el("p", "", c.thesis));
+    const wrap = el("div", "table-wrapper"), tbl = el("table"), thead = el("thead"), htr = el("tr"), tbody = el("tbody"), btr = el("tr");
+    wrap.tabIndex = 0; wrap.setAttribute("role", "region"); wrap.setAttribute("aria-label", `${c.ticker} 8 financial metrics`);
+    for (const [k, label] of metrics) {
+      htr.append(el("th", "", label));
+      const td = el("td", "", c.ledger[k] ?? "—"); td.dataset.label = label; btr.append(td);
+    }
+    thead.append(htr); tbody.append(btr); tbl.append(thead, tbody); wrap.append(tbl); card.append(wrap);
+    const flags = [...(c.verdict.red_flags || []), ...(c.verdict.disconfirming_evidence || [])];
+    const fbox = el("div", "flags");
+    fbox.append(el("strong", "", `Red Flags & Skeptic Rationale (${c.verdict.allow_buy ? "BUY allowed" : "BUY blocked"})`), el("p", "", c.verdict.rationale));
+    if (flags.length) { const ul = el("ul"); flags.forEach((f) => ul.append(el("li", "", f))); fbox.append(ul); }
+    card.append(fbox);
+    const links = [...(c.citations || []), ...(c.verdict.disconfirming_urls || [])];
+    if (links.length) {
+      const ul = el("ul", "cites");
+      links.forEach((u) => { const a = safeLink(u); if (a) { const li = el("li"); li.append(a); ul.append(li); } });
+      card.append(ul);
+    }
+    cards.append(card);
+  }
+}
+function handleEvent(evName, evId, rawData) {
+  if (evId) { state.lastId = evId; S.setItem("dl_eid", evId); syncMeta(true); }
+  if (!rawData) return;
+  const p = JSON.parse(rawData);
+  if (evName === "stage") { $("stage-badge").textContent = p.message || `Stage ${p.stage}`; $("stage-badge").className = "badge warn"; logLine($("stage-badge").textContent); }
+  else if (evName === "ticker") { $("tickers").append(el("span", "chip", p.ticker)); logLine(`Ticker screened: ${p.ticker}`); }
+  else if (evName === "ping") logLine("ping (stream alive)");
+  else if (evName === "error") { $("stage-badge").textContent = "failed"; $("stage-badge").className = "badge bad"; showErr(p.message || "Pipeline error"); logLine(`ERROR: ${p.message}`); }
+  else if (evName === "result" && p.brief) { $("stage-badge").textContent = "completed"; $("stage-badge").className = "badge ok"; logLine(`Completed (${p.brief.candidates?.length || 0} candidates)`); renderBrief(p.brief); }
+}
+async function openStream(resume) {
+  const key = $("api-key").value.trim(); if (!key || !state.runId) return;
+  if (state.ctrl) state.ctrl.abort(); state.ctrl = new AbortController();
+  $("stream-panel").classList.remove("hidden"); showErr(""); syncMeta(true);
+  const headers = { "X-API-Key": key };
+  if (resume && Number(state.lastId) > 0) headers["Last-Event-ID"] = state.lastId;
+  logLine(resume ? `Resuming stream from Last-Event-ID=${state.lastId}...` : "Connecting stream...");
+  try {
+    const res = await fetch(`/stream/${encodeURIComponent(state.runId)}`, { headers, signal: state.ctrl.signal });
+    if (!res.ok || !res.body) throw new Error(`Stream HTTP ${res.status}`);
+    const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";
+    while (true) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const blocks = buf.split(/\r?\n\r?\n/); buf = blocks.pop() || "";
+      for (const blk of blocks) {
+        let evName = "message", evId = "", data = [];
+        for (const ln of blk.split(/\r?\n/)) {
+          if (ln.startsWith("event:")) evName = ln.slice(6).trim();
+          else if (ln.startsWith("id:")) evId = ln.slice(3).trim();
+          else if (ln.startsWith("data:")) data.push(ln.slice(5).trimStart());
+        }
+        if (data.length) handleEvent(evName, evId, data.join("\n"));
+      }
+    }
+  } catch (err) {
+    if (err.name !== "AbortError") { $("stage-badge").textContent = "disconnected"; $("stage-badge").className = "badge warn"; showErr(`${err.message} — click Resume Stream to replay missed events.`); }
+  } finally { syncMeta(false); }
+}
+$("run-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("stream-panel").classList.remove("hidden"); $("result-panel").classList.add("hidden");
+  $("tickers").replaceChildren(); $("log").textContent = ""; showErr(""); state.brief = null; $("start-btn").disabled = true;
+  try {
+    const res = await fetch("/discover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": $("api-key").value.trim(), "Idempotency-Key": crypto.randomUUID() },
+      body: JSON.stringify({ preset: $("preset").value, context: $("context").value }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.detail || `POST /discover HTTP ${res.status}`);
+    state.runId = body.run_id; state.lastId = "0"; S.setItem("dl_run", state.runId); S.setItem("dl_eid", "0");
+    await openStream(false);
+  } catch (err) { showErr(err.message); } finally { $("start-btn").disabled = false; syncMeta(false); }
+});
+$("resume-btn").addEventListener("click", () => openStream(true));
+$("copy-btn").addEventListener("click", async () => { if (!state.brief) return; await navigator.clipboard.writeText(JSON.stringify(state.brief, null, 2)); $("copy-btn").textContent = "Copied!"; setTimeout(() => { $("copy-btn").textContent = "Copy JSON"; }, 1500); });
+$("dl-btn").addEventListener("click", () => { if (!state.brief) return; const url = URL.createObjectURL(new Blob([JSON.stringify(state.brief, null, 2)], { type: "application/json" })); const a = el("a"); a.href = url; a.download = `discoverylens-${state.brief.run_id.slice(0,8)}.json`; a.click(); URL.revokeObjectURL(url); });
+syncMeta(false); checkHealth();
+</script>
+</body>
+</html>
