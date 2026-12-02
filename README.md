@@ -2,15 +2,13 @@
 
 Guardrailed 3-stage equity discovery microservice (`FastAPI` + resumable `SSE` + `Pydantic v2` + `google-genai` + `Tavily` + `yfinance`) implemented in **1,449 lines of strict, auditable Python (`core/*.py`)**.
 
-## Table of Contents
-- [Architecture Flow](#architecture-flow)
-- [Evaluation Metrics & Failure / Abstention Analysis](#evaluation-metrics--failure--abstention-analysis)
-- [Security & Engineering Features](#security--engineering-features)
-- [Quickstart Instructions](#quickstart-instructions)
-- [Architecture & Engineering Decisions](#architecture--engineering-decisions)
-- [API Usage (`POST /discover` & `GET /stream/{run_id}`)](#api-usage-post-discover--get-streamrun_id)
-- [Local Development & Verification](#local-development--verification)
-- [Repository Layout](#repository-layout)
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![FastAPI + SSE](https://img.shields.io/badge/FastAPI-Resumable%20SSE-009688?logo=fastapi&logoColor=white)
+![Pydantic v2](https://img.shields.io/badge/Pydantic-v2%20Strict-E92063)
+![OWASP ASI](https://img.shields.io/badge/OWASP-ASI01%2F02%2F06%2F07%2F10-1E293B)
+![Tests](https://img.shields.io/badge/Offline%20Eval-74%20Passed-22C55E)
+
+![DiscoveryLens Core UI — Live SSE Stream & Discovery Brief](./docs/demo.png)
 
 ---
 
@@ -30,18 +28,59 @@ flowchart LR
     B -->|"GET /stream/{run_id} (Last-Event-ID replay + 15s ping)"| C
 ```
 
-1. **Ingress (`POST /discover`)** — Validates `X-API-Key` in constant time, deduplicates via `Idempotency-Key` (returning `409` on payload mismatch), enforces a `5 runs/min` per-IP token bucket, queues the async pipeline, and returns `202` with `run_id`.
-2. **Stage 1 — Gather (`core/pipeline.py`, `core/ledger.py`, `core/tools.py`)**
-   - `dislocated_quality` (`quant_first=True`): Computes the frozen 8-metric `LedgerRow` from `yfinance` across `seed_tickers`, applies the deterministic fail-closed kill-switch, and runs budgeted Tavily search (`STAGE1_SEARCH_CAP=6`) to extract `EvidencePack` (typed facts + raw quoted URLs only; zero summary/recommendation prose).
-   - `policy_import_substitution` & `supply_chain` (`quant_first=False`): Runs budgeted Tavily search (`6` cap) and `Stage1Extraction` first, then enriches discovered tickers via `yfinance` into a SHA-256 sealed `CandidateLedger`.
-   - Streams `stage` and live `ticker` events over SSE as candidates are screened.
-3. **Stage 2 — Isolated Skeptic (`core/pipeline.py`, `core/llm.py`)**
-   - Launches a fresh, isolated Gemini context per candidate (zero Stage 1 narrative prose or Stage 3 schemas) plus shared Stage 2 Tavily search (`STAGE2_SEARCH_CAP=4`) focused solely on bear-case risks and disconfirming evidence → `RiskVerdict`.
-   - Retries once on JSON/schema validation failure; if validation still fails, tags the candidate `UNVERIFIED` upfront (`allow_buy=False`, blocking `BUY`). On a Stage 2 crash, aborts the run and emits a sanitized SSE `error` event.
-4. **Stage 3 — Synthesize (`core/pipeline.py`, `core/ledger.py`)**
-   - Re-verifies every `LedgerRow` SHA-256 digest (`verify_ledger_integrity`) before calling Gemini.
-   - Generates `SynthesisDraft` using `LedgerRow` as sole financial truth, deterministically enforces `RiskVerdict` gating (`UNVERIFIED` → `UNVERIFIED`, `REJECT` + `BUY` → `PASS`, `!allow_buy` + `BUY` → `WATCH`), and emits the final `DiscoveryBrief` on SSE `result`.
-5. **Resumable Stream (`GET /stream/{run_id}`)** — Replays missed events via `Last-Event-ID` from a bounded in-memory deque (`256` events/run, `300s` TTL cleanup) and emits `15s` `ping` heartbeats.
+- **Ingress (`POST /discover`):** Constant-time `X-API-Key` auth, `Idempotency-Key` deduplication (`409` on mismatch), `5/min` per-IP rate limit, returns `202` + `run_id`.
+- **Stage 1 — Gather:** Runs `quant_first` (`dislocated_quality` kill-switch) or web-first (`policy_import_substitution`, `supply_chain`) into typed `EvidencePack` + SHA-256 sealed `CandidateLedger`, streaming live `ticker` events.
+- **Stage 2 — Isolated Skeptic:** Fresh Gemini context per ticker with zero Stage 1 prose + disconfirming Tavily search (`cap=4`) → `RiskVerdict` (tags `UNVERIFIED` fail-closed on parse retry failure).
+- **Stage 3 — Synthesize:** Re-verifies every `LedgerRow` SHA-256 digest before synthesis, enforces `RiskVerdict` BUY-gating deterministically in Python, and emits `DiscoveryBrief`.
+- **Resumable Stream (`GET /stream/{run_id}`):** Replays missed SSE events via `Last-Event-ID` from a `256`-event / `300s`-TTL buffer with `15s` `ping` heartbeats.
+
+---
+
+## Sample `DiscoveryBrief` Output
+
+<details>
+<summary>View sample Stage 3 <code>result</code> payload (audited 8-metric <code>LedgerRow</code> + fail-closed <code>RiskVerdict</code>)</summary>
+
+```json
+{
+  "run_id": "ed15770a729f4c31a9b8e1102a5b4011",
+  "preset": "policy_import_substitution",
+  "generated_at": "2026-12-02T03:21:29Z",
+  "candidates": [
+    {
+      "ticker": "TATAPOWER.NS",
+      "action": "WATCH",
+      "ledger": {
+        "ticker": "TATAPOWER.NS",
+        "currency": "INR",
+        "mcap_cr": "132450.5",
+        "trailing_pe": "33.4",
+        "roic_pct": "11.8",
+        "cfo_to_pat": "1.12",
+        "debt_to_equity": "1.34",
+        "adtv_20d_cr": "312.4",
+        "drawdown_52w_pct": "14.2",
+        "ebit_ev_yield_pct": "4.1",
+        "as_of": "2026-12-02T03:21:15Z",
+        "sha256": "8e3b...f41a"
+      },
+      "verdict": {
+        "ticker": "TATAPOWER.NS",
+        "status": "CAUTION",
+        "allow_buy": false,
+        "red_flags": ["Elevated capex debt-to-equity (1.34) and PSU/DISCOM receivable cycles"],
+        "disconfirming_evidence": ["Domestic solar module competition compressing cell margins"],
+        "disconfirming_urls": ["https://example.com/solar-margin-note"],
+        "rationale": "Strong domestic policy tailwind, but leverage and working-capital risk block BUY."
+      },
+      "thesis": "Commissioned 4.3 GW solar cell/module capacity captures domestic DCR demand; BUY downgraded to WATCH per Skeptic leverage caution.",
+      "citations": ["https://example.com/tata-power-filing"]
+    }
+  ]
+}
+```
+
+</details>
 
 ---
 
@@ -55,8 +94,8 @@ flowchart LR
 | Live 1-Stock Integration Smoke (`RUN_LIVE_SMOKE=1`) | Real `.env` Gemini (`response_json_schema`) + Tavily + `yfinance` end-to-end on `TCS.NS` (`supply_chain`) | **1 passed** (`34.57s`) | [`tests/core/test_guardrails.py`](./tests/core/test_guardrails.py) |
 | Static Lint (`ruff check .`) | `E`, `F`, `I`, `B`, `UP`, `S` rules across `core/`, `ui/`, `tests/` | **0 issues** | [`pyproject.toml`](./pyproject.toml) |
 | Strict Type Check (`mypy .`) | `strict = true` across 19 Python source files | **0 errors** | [`pyproject.toml`](./pyproject.toml) |
-| Secret Leak Scan (`gitleaks dir` & `gitleaks git`) | Working directory + full git history (23 commits) | **0 leaks found** | [`.gitleaks.toml`](./.gitleaks.toml) |
-| Runtime Code Size (`wc -l core/*.py`) | All runtime modules (excluding tests & docs) | **1,449 / 1,450 LOC** | [`tests/core/test_loc_budget.py`](./tests/core/test_loc_budget.py) |
+| Secret Leak Scan (`gitleaks dir` & `gitleaks git`) | Working directory + full git history | **0 leaks found** | [`.gitleaks.toml`](./.gitleaks.toml) |
+| Runtime Code Size (`wc -l core/*.py`) | All runtime modules (excluding tests, `ui/`, & docs) | **1,449 / 1,450 LOC** | [`tests/core/test_loc_budget.py`](./tests/core/test_loc_budget.py) |
 
 ### Failure & Abstention Matrix (Fail-Closed Behavior)
 
@@ -129,7 +168,7 @@ Grounded in [`docs/DECISIONS.md`](./docs/DECISIONS.md) and [`docs/PLAN.md`](./do
 | :--- | :--- | :--- | :--- |
 | **Pipeline Topology** | 3 isolated stages (`Gather -> Skeptic -> Synthesize`) | Separates fact gathering, adversarial verification, and synthesis so Stage 1 data cannot bias Stage 2/3 | +2–4s extra LLM round-trip |
 | **Strategy Presets** | 1 `StrategyPreset` config table (`3` presets, `1` path each) | Centralizes strategy routing (`quant_first` vs web-first) while always enriching candidates via `yfinance` | Web-first presets favor news-covered names |
-| **Financial Ledger** | Unified frozen 8-metric `LedgerRow` + `StrictDecimal` + SHA-256 | Keeps quantitative screening deterministic and auditable directly from `yfinance` | Patchy NSE filings (~2.6% missing EBIT) fail closed under `dislocated_quality` |
+| **Financial Ledger** | Unified frozen 8-metric `LedgerRow` + `StrictDecimal` + SHA-256 | Keeps quantitative screening deterministic from `yfinance` (with currency-safe `income_stmt` EBIT fallback) | Currency-mismatched filings (e.g., USD `financialCurrency` on `.NS`) fail closed under `dislocated_quality` |
 | **Guardrails & Quotas** | `<web_{nonce}>`, `6`/`4` caps, exact dedup, single `.env` key + backup model | Drops multi-key rotation and fuzzy dedup false-positives | Daily quota exhaustion halts runs until `.env` key/model is updated |
 | **Transport & State** | Async job + resumable SSE (`Last-Event-ID`, RAM buffer, `300s` TTL) | Survives browser refreshes & Wi-Fi drops without DB infra | In-memory `run_id` state & `5/min` IP limits reset on process restart |
 
@@ -140,7 +179,7 @@ Grounded in [`docs/DECISIONS.md`](./docs/DECISIONS.md) and [`docs/PLAN.md`](./do
 DiscoveryLens Core exposes `GET /health` (unauthenticated), `POST /discover` (queues a run and returns `run_id`), and `GET /stream/{run_id}` (resumable SSE stream).
 
 ### Supported Presets
-- `dislocated_quality` (`quant_first=True`, `require_dislocation=True` — screens NSE seed compounders first)
+- `dislocated_quality` (`quant_first=True`, `require_dislocation=True` — screens 12 NSE compounder seeds first)
 - `policy_import_substitution` (`quant_first=False` — PLI, tariffs, domestic capex, import substitution)
 - `supply_chain` (`quant_first=False` — China+1 manufacturing wins, export orderbooks, chokepoints)
 
@@ -252,7 +291,8 @@ discoverylens-core/
 │   └── ui/
 │       └── test_ui.py           # Static UI headers, markers & API route preservation tests
 ├── docs/
-│   ├── PLAN.md              # 6-slice architecture & verification plan
+│   ├── demo.png             # Static UI screenshot (live SSE stream + DiscoveryBrief)
+│   ├── PLAN.md              # 7-slice architecture & verification plan
 │   └── DECISIONS.md         # Locked architectural & security decisions
 ├── AGENTS.md                # Phase-gate workflow & hard engineering rules
 ├── STATE.md                 # Slice completion metrics & tech debt log
